@@ -76,6 +76,28 @@ func TestStorageValidationDoesNotEchoSecrets(t *testing.T) {
 	}
 }
 
+func TestObjectStorageEndpointSupport(t *testing.T) {
+	connection := S3{Bucket: "images", Region: "auto", AccessKeyID: "access", SecretAccessKey: "secret", Addressing: "path", Prefix: "owned/"}
+	storage := Storage{Backend: "s3", S3: &connection}
+	for _, host := range []string{"s3.amazonaws.com", "bucket.s3.us-west-2.amazonaws.com", "s3.cn-north-1.amazonaws.com.cn", "s3.us-east-1.api.aws", "S3.AMAZONAWS.COM."} {
+		connection.Endpoint = "https://" + host
+		if err := storage.Validate(); err == nil || !strings.Contains(err.Error(), "Cloudflare R2") {
+			t.Errorf("AWS S3 endpoint %q was accepted or lacked migration guidance: %v", host, err)
+		}
+	}
+	for _, host := range []string{"account.r2.cloudflarestorage.com", "account.eu.r2.cloudflarestorage.com", "objects.example.test", "amazonaws.com.example.test"} {
+		connection.Endpoint = "https://" + host
+		if err := storage.Validate(); err != nil {
+			t.Errorf("Explicit compatible endpoint %q was rejected: %v", host, err)
+		}
+	}
+	storage.Backend = "local"
+	connection.Endpoint = "https://s3.amazonaws.com"
+	if err := storage.Validate(); err != nil {
+		t.Fatalf("Inactive object-storage settings blocked local storage: %v", err)
+	}
+}
+
 func TestPrivateConfigurationAndIndependentMigrationRoots(t *testing.T) {
 	source, target := t.TempDir(), t.TempDir()
 	if err := os.WriteFile(filepath.Join(source, ".env"), []byte("PEBRIL_DATABASE_BACKEND=sqlite\n"), 0600); err != nil {

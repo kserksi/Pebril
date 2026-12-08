@@ -35,6 +35,11 @@ let accountRequest = 0;
 let usersRequest = 0;
 let galleryOffset = 0;
 let galleryRequest = 0;
+let galleryToolsRequest = 0;
+let galleryFilter = '';
+let galleryCursors = [null];
+let galleryNext = null;
+let galleryRevealedKey = null;
 let detailRequest = 0;
 const galleryLimit = 20;
 const accountStatus = document.querySelector('#account-status');
@@ -54,6 +59,7 @@ async function api(path, method = 'GET', data) {
     expireSession();
     throw new Error('Your session has expired. Sign in again.');
   }
+  if (response.status === 204) return;
   const value = await response.json();
   if (!response.ok) throw Object.assign(new Error(value.error || `HTTP ${response.status}`), {status: response.status, code: value.code});
   return value;
@@ -526,10 +532,32 @@ async function watchImage(row,owner) {
   if(!row.deleted && revision===sessionRevision && account?.id===owner)loadAccount().catch(()=>{});
 }
 
+function resetGalleryPages() {
+  galleryOffset = 0;
+  galleryCursors = [null];
+  galleryNext = null;
+}
+function clearGalleryKey() {
+  if (galleryRevealedKey) galleryRevealedKey.textContent = '';
+  galleryRevealedKey = null;
+}
+globalThis.addEventListener?.('pagehide', clearGalleryKey);
+
+function clearGalleryTools() {
+  galleryToolsRequest++;
+  document.querySelector('#gallery-tools').replaceChildren();
+  document.querySelector('#gallery-tools-status').textContent = '';
+}
 function clearGallery() {
   galleryRequest++;
   detailRequest++;
-  galleryOffset = 0;
+  clearGalleryKey();
+  resetGalleryPages();
+  galleryFilter = '';
+  document.querySelector('#gallery-filter-tags').value = '';
+  document.querySelector('#gallery-tag-mode').value = 'all';
+  document.querySelector('#gallery-filter-day').value = '';
+  clearGalleryTools();
   document.querySelector('#gallery-section').hidden = true;
   document.querySelector('#gallery-all').checked = false;
   document.querySelector('#gallery-images').replaceChildren();
@@ -544,6 +572,7 @@ async function loadGallery() {
   const request = ++galleryRequest;
   const current = () => revision === sessionRevision && request === galleryRequest && account;
   detailRequest++;
+  clearGalleryKey();
   document.querySelector('#gallery-images').replaceChildren();
   galleryDetail.replaceChildren();
   document.querySelector('#gallery-status').textContent = 'Loading images...';
@@ -551,12 +580,16 @@ async function loadGallery() {
   document.querySelector('#gallery-next').disabled = true;
   const all = account.admin && document.querySelector('#gallery-all').checked;
   try {
-    const value = await api(`images?limit=${galleryLimit}&offset=${galleryOffset}${all ? '&scope=all' : ''}`);
+    const cursor = galleryCursors[galleryOffset / galleryLimit];
+    const scope = all ? '&scope=all' : '';
+    const query = galleryFilter ? galleryFilter + (cursor ? `&before=${encodeURIComponent(cursor)}` : '') : `&offset=${galleryOffset}`;
+    const value = await api(`images?limit=${galleryLimit}${query}${scope}`);
     if (!current()) return;
-    if (galleryOffset && galleryOffset >= value.total) {
-      galleryOffset = Math.max(0, Math.floor((value.total - 1) / galleryLimit) * galleryLimit);
+    if (galleryOffset && !value.images.length) {
+      galleryOffset = galleryFilter ? galleryOffset - galleryLimit : Math.max(0, Math.floor((value.total - 1) / galleryLimit) * galleryLimit);
       return loadGallery();
     }
+    galleryNext = value.next || null;
     document.querySelector('#gallery-images').replaceChildren(...value.images.map(image => {
       const row = document.createElement('li');
       const summary = document.createElement('p');
@@ -569,14 +602,15 @@ async function loadGallery() {
     }));
     document.querySelector('#gallery-status').textContent = value.total ? `Images ${galleryOffset + 1}–${galleryOffset + value.images.length} of ${value.total}.` : 'No images.';
     document.querySelector('#gallery-previous').disabled = galleryOffset === 0;
-    document.querySelector('#gallery-next').disabled = galleryOffset + galleryLimit >= value.total;
+    document.querySelector('#gallery-next').disabled = galleryFilter ? !galleryNext : galleryOffset + galleryLimit >= value.total;
   } catch (error) {
     if (current()) document.querySelector('#gallery-status').textContent = error.message;
   }
 }
-async function inspectImage(id, listCurrent, row) {
+async function inspectImage(id, listCurrent, row, showControls = false) {
   const revision = sessionRevision;
   const request = ++detailRequest;
+  clearGalleryKey();
   const current = () => listCurrent() && request === detailRequest;
   const detail = galleryDetail;
   row.append(detail);
@@ -594,10 +628,10 @@ async function inspectImage(id, listCurrent, row) {
       files.append(row);
     }
     detail.replaceChildren(title, summary, files);
-    if (image.state === 'completed' && image.url) {
+    if (image.visibility !== 'private' && image.state === 'completed' && image.url) {
       const link = document.createElement('a'); link.href = image.url; link.textContent = 'Open public result'; link.target = '_blank'; link.rel = 'noopener'; detail.append(link);
     }
-    if (image.cover_url) {
+    if (image.visibility !== 'private' && image.cover_url) {
       const cover = document.createElement('a'); cover.href = image.cover_url; cover.textContent = 'Open cover'; detail.append(' ', cover);
     }
     if (image.original_available) {
@@ -625,11 +659,237 @@ async function inspectImage(id, listCurrent, row) {
       } finally { remove.disabled = false; }
     });
     detail.append(remove);
+    const controls = document.createElement('div');
+    const manage = galleryButton('Manage visibility and tags', async () => {
+      manage.disabled = true;
+      try {
+        await loadImageControls(image, controls, current, () => inspectImage(id, listCurrent, row, true));
+      } catch (error) {
+        if (current()) controls.textContent = error.message;
+      } finally {
+        if (current()) manage.disabled = false;
+      }
+    });
+    const management = document.createElement('div');
+    management.append(manage, controls);
+    detail.append(management);
+    if (showControls) {
+      await loadImageControls(image, controls, current, () => inspectImage(id, listCurrent, row, true));
+    }
   } catch (error) {
     if (current()) detail.textContent = error.message;
   }
 }
+function galleryButton(label, handler) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = label;
+  button.addEventListener('click', handler);
+  return button;
+}
+
+function galleryText(text) {
+  const output = document.createElement('p');
+  output.textContent = text;
+  return output;
+}
+
+function galleryAction(controls, status, current, action) {
+  return async () => {
+    if (!current() || controls.disabled) return;
+    controls.disabled = true;
+    status.textContent = '';
+    try {
+      await action();
+    } catch (error) {
+      if (current()) status.textContent = error.message;
+    } finally {
+      controls.disabled = false;
+    }
+  };
+}
+
+async function loadImageControls(image, panel, current, refresh) {
+  if (!current()) return;
+  clearGalleryKey();
+  panel.textContent = 'Loading image controls...';
+  const base = `images/${encodeURIComponent(image.id)}`;
+  const [access, assigned] = await Promise.all([api(`${base}/visibility`), api(`${base}/tags`)]);
+  if (!current()) return;
+  const controls = document.createElement('fieldset');
+  const status = galleryText('');
+  status.setAttribute('role', 'status');
+  const action = callback => galleryAction(controls, status, current, callback);
+  const privateImage = access.visibility === 'private';
+  const owner = image.owner_id === account.id;
+  const nextVisibility = privateImage ? 'public' : 'private';
+  const visibility = galleryButton(`Make ${nextVisibility}`, action(async () => {
+    if (!confirm(`Make this image ${nextVisibility}?`)) return;
+    await api(`${base}/visibility`, 'POST', {visibility: nextVisibility});
+    if (current()) await refresh();
+  }));
+  controls.append(galleryText(`Visibility: ${access.visibility}`), visibility);
+  if (privateImage) {
+    const link = document.createElement('a');
+    link.href = `/p/${encodeURIComponent(image.id)}`;
+    link.textContent = 'Open private sharing page';
+    link.target = '_blank';
+    link.rel = 'noopener';
+    controls.append(' ', link);
+    if (owner) {
+      const keyStatus = galleryText(access.key?.issued ? `Key expires ${new Date(access.key.expires_at).toISOString()}.` : 'No active key.');
+      const revealed = galleryText('');
+      const minutes = document.createElement('input');
+      minutes.type = 'number'; minutes.min = '1'; minutes.max = '4320'; minutes.step = '1';
+      const lifetime = document.createElement('label');
+      lifetime.append('Key lifetime in minutes (optional) ', minutes);
+      const revoke = galleryButton('Revoke key', action(async () => {
+        if (!confirm('Revoke the key and end existing private visits?')) return;
+        revealed.textContent = '';
+        await api(`${base}/key`, 'DELETE');
+        if (!current()) return;
+        keyStatus.textContent = 'No active key.';
+        issue.textContent = 'Create key';
+        revoke.disabled = true;
+      }));
+      revoke.disabled = !access.key?.issued;
+      const issue = galleryButton(access.key?.issued ? 'Rotate key' : 'Create key', action(async () => {
+        if (minutes.value && (!Number.isInteger(Number(minutes.value)) || Number(minutes.value) < 1 || Number(minutes.value) > 4320)) {
+          throw new Error('Enter a whole number from 1 to 4320 minutes.');
+        }
+        if (!revoke.disabled && !confirm('Rotate the key and end existing private visits?')) return;
+        revealed.textContent = '';
+        const created = await api(`${base}/key`, 'POST', minutes.value ? {lifetime_ms: Number(minutes.value) * 60000} : {});
+        if (!current()) return;
+        keyStatus.textContent = `Key expires ${new Date(created.expires_at).toISOString()}.`;
+        galleryRevealedKey = revealed;
+        revealed.textContent = `Copy this key now: ${created.key}`;
+        issue.textContent = 'Rotate key';
+        revoke.disabled = false;
+      }));
+      controls.append(keyStatus, lifetime, issue, revoke, revealed);
+    }
+  }
+  const tags = document.createElement('ul');
+  const renderTags = names => {
+    tags.replaceChildren(...names.map(name => {
+      const item = document.createElement('li');
+      item.append(name, ' ', galleryButton('Remove tag', action(async () => {
+        const value = await api(`${base}/tags`, 'DELETE', {name});
+        if (current()) renderTags(value.tags);
+      })));
+      return item;
+    }));
+  };
+  renderTags(assigned.tags);
+  const input = document.createElement('input');
+  const label = document.createElement('label');
+  label.append('Tag name ', input);
+  const add = galleryButton('Add tag', action(async () => {
+    const name = input.value;
+    if (!name) throw new Error('Enter a tag name.');
+    const value = await api(`${base}/tags`, 'POST', {tags: [name]});
+    if (!current()) return;
+    input.value = '';
+    renderTags(value.tags);
+  }));
+  controls.append(galleryText('Image tags'), tags, label, add, status);
+  panel.replaceChildren(controls);
+}
+
+function galleryTagFilter() {
+  const names = document.querySelector('#gallery-filter-tags').value.split(/\r?\n/).filter(name => !/^[ \t]*$/.test(name));
+  const mode = document.querySelector('#gallery-tag-mode').value === 'any' ? 'any' : 'all';
+  return names.length ? names.map(name => `&tag=${encodeURIComponent(name)}`).join('') + `&tags_mode=${mode}` : '';
+}
+
+function applyGalleryFilters(event) {
+  event?.preventDefault();
+  const day = document.querySelector('#gallery-filter-day').value;
+  galleryFilter = galleryTagFilter();
+  if (day) {
+    const start = Date.parse(`${day}T00:00:00Z`);
+    if (Number.isFinite(start)) galleryFilter += `&from=${start}&to=${start + 86400000}`;
+  }
+  resetGalleryPages();
+  return loadGallery();
+}
+
+async function openGalleryTools(load) {
+  if (!account) return;
+  clearGalleryTools();
+  const request = galleryToolsRequest;
+  const revision = sessionRevision;
+  const current = () => request === galleryToolsRequest && revision === sessionRevision && account;
+  const panel = document.querySelector('#gallery-tools');
+  const status = document.querySelector('#gallery-tools-status');
+  const controls = document.createElement('fieldset');
+  panel.append(controls);
+  await galleryAction(controls, status, current, () => load(controls, status, current))();
+}
+
+function openTimeline() {
+  return openGalleryTools(async (controls, status, current) => {
+    status.textContent = 'Loading upload days...';
+    const scope = account.admin && document.querySelector('#gallery-all').checked ? '&scope=all' : '';
+    const query = (scope + galleryTagFilter()).slice(1);
+    const result = await api(query ? `images/timeline?${query}` : 'images/timeline');
+    if (!current()) return;
+    status.textContent = result.buckets.length ? 'Upload days (UTC)' : 'No upload days match.';
+    for (const bucket of result.buckets) {
+      controls.append(galleryButton(`${bucket.day} (${bucket.count})`, () => {
+        if (!current()) return;
+        document.querySelector('#gallery-filter-day').value = bucket.day;
+        return applyGalleryFilters();
+      }));
+    }
+  });
+}
+
+function openTagLibrary() {
+  return openGalleryTools(async (controls, status, current) => {
+    status.textContent = 'Loading your tags...';
+    const tags = await api('tags');
+    if (!current()) return;
+    status.textContent = 'My tag library';
+    const names = document.createElement('ul');
+    for (const tag of tags) {
+      const item = document.createElement('li');
+      item.append(`${tag.name} (${tag.count}) `, galleryButton('Delete tag', galleryAction(controls, status, current, async () => {
+        if (!confirm(`Delete ${tag.name} from your library and images?`)) return;
+        await api('tags', 'DELETE', {name: tag.name});
+        if (current()) await Promise.all([openTagLibrary(), applyGalleryFilters()]);
+      })));
+      names.append(item);
+    }
+    const name = document.createElement('input');
+    const label = document.createElement('label');
+    label.append('Tag name ', name);
+    const create = galleryButton('Create tag', galleryAction(controls, status, current, async () => {
+      if (!name.value) throw new Error('Enter a tag name.');
+      await api('tags', 'POST', {name: name.value});
+      if (current()) await openTagLibrary();
+    }));
+    controls.append(names, label, create);
+  });
+}
+
+document.querySelector('#gallery-filters').addEventListener('submit', applyGalleryFilters);
+document.querySelector('#gallery-timeline').addEventListener('click', openTimeline);
+document.querySelector('#gallery-tag-library').addEventListener('click', openTagLibrary);
 document.querySelector('#refresh-gallery').addEventListener('click', loadGallery);
-document.querySelector('#gallery-all').addEventListener('change', () => { galleryOffset = 0; return loadGallery(); });
-document.querySelector('#gallery-previous').addEventListener('click', () => { galleryOffset = Math.max(0, galleryOffset - galleryLimit); return loadGallery(); });
-document.querySelector('#gallery-next').addEventListener('click', () => { galleryOffset += galleryLimit; return loadGallery(); });
+document.querySelector('#gallery-all').addEventListener('change', () => {
+  clearGalleryTools();
+  resetGalleryPages();
+  return loadGallery();
+});
+document.querySelector('#gallery-previous').addEventListener('click', () => {
+  galleryOffset = Math.max(0, galleryOffset - galleryLimit);
+  return loadGallery();
+});
+document.querySelector('#gallery-next').addEventListener('click', () => {
+  if (galleryFilter && !galleryNext) return;
+  galleryOffset += galleryLimit;
+  galleryCursors[galleryOffset / galleryLimit] = galleryNext;
+  return loadGallery();
+});

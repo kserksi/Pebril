@@ -2,9 +2,9 @@
   "storage": {
     "backend": "s3",
     "s3": {
-      "endpoint": "https://objects.example.invalid",
+      "endpoint": "https://YOUR_ACCOUNT_ID.r2.cloudflarestorage.com",
       "bucket": "your-image-bucket",
-      "region": "YOUR_SIGNING_REGION",
+      "region": "auto",
       "addressing": "path",
       "prefix": "your-exclusive-pebril-prefix/",
       "access_key_id": "YOUR_ACCESS_KEY_ID",

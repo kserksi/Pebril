@@ -128,22 +128,22 @@ var (
 // galleryListKeys is the query allowlist for the image list. tags_mode is the
 // contract name; mode is accepted as an alias.
 var galleryListKeys = map[string]bool{
-	"limit": true, "offset": true, "scope": true, "tags": true, "tags_mode": true, "mode": true, "from": true, "to": true, "before": true, "group": true,
+	"limit": true, "offset": true, "scope": true, "tags": true, "tag": true, "tags_mode": true, "mode": true, "from": true, "to": true, "before": true, "group": true,
 }
 
 var galleryTimelineKeys = map[string]bool{
-	"scope": true, "tags": true, "tags_mode": true, "mode": true, "from": true, "to": true,
+	"scope": true, "tags": true, "tag": true, "tags_mode": true, "mode": true, "from": true, "to": true,
 }
 
 func galleryQueryError(c *gin.Context, message, code string) {
 	c.JSON(400, gin.H{"error": message, "code": code})
 }
 
-// galleryListQuery rejects unknown and repeated query parameters.
+// galleryListQuery rejects unknown or repeated parameters except the tag list.
 func galleryListQuery(c *gin.Context, keys map[string]bool) (url.Values, bool) {
 	query := c.Request.URL.Query()
 	for key, values := range query {
-		if !keys[key] || len(values) != 1 {
+		if !keys[key] || (key != "tag" && len(values) != 1) {
 			galleryQueryError(c, "Invalid gallery query", codeInvalidGalleryQuery)
 			return nil, false
 		}
@@ -189,18 +189,23 @@ func galleryFilterValues(c *gin.Context, session auth.Session, query url.Values,
 			return filter, false
 		}
 	}
-	if values, ok := query["tags"]; ok && values[0] != "" {
-		parts := strings.Split(values[0], ",")
-		names := make([]string, 0, len(parts))
-		for _, part := range parts {
-			name, err := store.NormalizeTagName(part)
-			if err != nil {
-				tagError(c, err)
-				return filter, false
-			}
-			names = append(names, name)
+	names := query["tag"]
+	if query.Has("tags") {
+		if query.Has("tag") {
+			galleryQueryError(c, "Use tag or tags, not both", codeInvalidGalleryQuery)
+			return filter, false
 		}
-		filter.Tags = names
+		if value := query.Get("tags"); value != "" {
+			names = strings.Split(value, ",")
+		}
+	}
+	for _, value := range names {
+		name, err := store.NormalizeTagName(value)
+		if err != nil {
+			tagError(c, err)
+			return filter, false
+		}
+		filter.Tags = append(filter.Tags, name)
 	}
 	mode := ""
 	if values, ok := query["tags_mode"]; ok {
@@ -305,7 +310,7 @@ func galleryList(authentication *auth.Service, service *uploads.Service) gin.Han
 			return
 		}
 		cursorMode := query.Has("before")
-		for _, key := range []string{"tags", "tags_mode", "mode", "from", "to"} {
+		for _, key := range []string{"tags", "tag", "tags_mode", "mode", "from", "to"} {
 			cursorMode = cursorMode || query.Has(key)
 		}
 		if !cursorMode {

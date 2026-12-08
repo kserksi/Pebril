@@ -43,6 +43,14 @@ func (s Storage) Validate() error {
 	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || endpoint.Opaque != "" {
 		return errors.New("storage.s3.endpoint must be an HTTPS URL without credentials, query or fragment")
 	}
+	if s.Backend == "s3" {
+		host := strings.TrimSuffix(strings.ToLower(endpoint.Hostname()), ".")
+		for _, suffix := range []string{"amazonaws.com", "amazonaws.com.cn", "api.aws"} {
+			if host == suffix || strings.HasSuffix(host, "."+suffix) {
+				return errors.New("AWS S3 endpoints are unsupported; configure a Cloudflare R2 endpoint")
+			}
+		}
+	}
 	if c.Bucket == "" || strings.ContainsAny(c.Bucket, "/\\\x00\r\n") || c.Region == "" || strings.TrimSpace(c.Region) != c.Region || c.AccessKeyID == "" || c.SecretAccessKey == "" {
 		return errors.New("storage.s3 requires bucket, region and explicit paired credentials")
 	}

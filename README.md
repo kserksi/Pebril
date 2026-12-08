@@ -26,16 +26,16 @@ The complete image host is still under development. Current releases are suitabl
 | Image conversion | Validate uploads and prepare suitable output formats. |
 | Online sharing | Provide links with the image's access rules. |
 
-Conversion, public result links, and basic gallery management are available. Private sharing and batch gallery management remain planned.
+Conversion, public result links, private sharing, and individual gallery management are available. Batch gallery management remains planned.
 
 ## What is available today?
 
-The development branch is **0.0.10-dev**, adding MySQL 8.4 and generic S3-compatible storage alongside SQLite and local storage. Cloudflare R2 is the supported object store; the S3-compatible path is implemented and exercised against R2 (preflight, upload, delivery, restart on SQLite and MySQL). AWS S3 is not in scope for this release and remains theoretically supported through the same S3 API. The current `dev` source includes the security update for this version: Go 1.26.10, patched Go dependencies, and a pinned native runtime with reviewed advisory dispositions. Earlier builds carrying the same version do not include this update; use the current `dev` commit and its matching checked build. Checked builds of the current `dev` source are published as development prereleases on the [Releases page](https://github.com/kserksi/Pebril/releases).
+The development branch is **0.0.11-dev**. It adds private sharing, per-user tags, and upload-time discovery. Development source includes controls in the built-in gallery for visibility, keys, tag management, and timeline filtering. The published [v0.0.11-dev prerelease](https://github.com/kserksi/Pebril/releases/tag/v0.0.11-dev) provides the original APIs and private visitor page. Cloudflare R2 is the supported object store. It uses the S3-compatible API, and limiting provider support to R2 keeps maintenance and compatibility testing within project capacity.
 
 | Capability | Current status |
 |---|---|
 | Configuration, JSON hot reload, SQLite, and readiness checks | Available |
-| MySQL 8.4 and Cloudflare R2 object storage | Implemented and exercised against R2; the S3-compatible path is theoretical beyond R2 |
+| MySQL 8.4 and Cloudflare R2 object storage | SQLite and MySQL can use local disk or Cloudflare R2 |
 | Administrator initialization, login/logout, and upload-only tokens | Available |
 | Image reception, content validation, quota checks, and safe storage | Available |
 | Static conversion | PNG, JPEG, WebP, and deployment-enabled AVIF output |
@@ -44,18 +44,19 @@ The development branch is **0.0.10-dev**, adding MySQL 8.4 and generic S3-compat
 | Browser recovery | Account-bound local records, original-file reselection for upload retries, and manual history clearing |
 | Runtime setup | Independent Bash launcher, consented downloads, offline reuse, and component recovery |
 | Ordinary accounts | Registration, account status, and administrator controls for ordinary-user status, quota, and password reset |
-| Basic gallery | Paginated owner/administrator views, image details, and individual deletion |
+| Basic gallery | Owner/administrator views, image details and deletion, plus per-user tags and upload-day filtering |
 | Original downloads | Authenticated owner/administrator downloads when enabled and an original is retained |
 | Email, self-service password recovery, and account deletion/export | Planned; unavailable |
 | Batch gallery management | Planned; unavailable |
 | Resource controls | Memory-based concurrency, restricted startup, and administrator warnings |
-| Private sharing and PicGo integration | Planned; unavailable |
+| Private sharing | Per-image visibility and expiring, revocable owner-issued keys |
+| PicGo integration | Planned |
 
 Official system-package installation and recovery validation remain pending.
 
 ## Where is the project heading?
 
-The first complete version is intended to connect multi-user image management, modern-format processing, and public/private sharing. Linux binaries support SQLite/local storage and the new MySQL/S3-compatible adapters. Docker, Cloudflare Workers, and optional Windows support remain later directions. See the Roadmap for progress; unfinished work has no new estimated completion dates.
+The first complete version is intended to connect multi-user image management, modern-format processing, and public/private sharing. Linux binaries support SQLite and MySQL with local storage or Cloudflare R2. Docker, Cloudflare Workers, and optional Windows support remain later directions. See the Roadmap for progress; unfinished work has no new estimated completion dates.
 
 Development versions use `x.y.z-dev`. The first stable release will be `1.0.0`.
 
@@ -94,11 +95,11 @@ Upload-only tokens use `POST /api/v1/uploads` with a multipart `file` field and 
 
 Deploy external access behind HTTPS. Web sessions use protected cookies; web writes require same-origin requests and CSRF protection. Never put credentials in URLs.
 
-Paths resolve relative to the executable. Copy `.env.example` to `.env` for deployment settings, which require restart. Missing runtime configuration generates `config.json`; valid processing-policy changes apply automatically, and invalid changes retain the last valid configuration. Optional S3 connection/backend changes in that file require restart; mixed storage/policy changes are rejected atomically. Data uses `data/`, and native libraries use `bin/`.
+Paths resolve relative to the executable. Copy `.env.example` to `.env` for deployment settings, which require restart. Missing runtime configuration generates `config.json`; valid processing-policy changes apply automatically, and invalid changes retain the last valid configuration. Optional R2 connection/backend changes in that file require restart; mixed storage/policy changes are rejected atomically. Data uses `data/`, and native libraries use `bin/`.
 
 For upgrades, stop the service, back up configuration and data, and deploy into a new directory while preserving configured data paths. Do not replace live configuration with examples.
 
-Database settings belong in `.env`: select MySQL with `PEBRIL_DATABASE_BACKEND=mysql` and supply a private `PEBRIL_MYSQL_DSN`. Optional S3 settings belong in `config.json`; merge `config.s3.example.json` into existing processing settings and supply your HTTPS endpoint, bucket, signing region, addressing style, exclusive prefix and keys. Keep credential-bearing files private to the service user. Images continue through Pebril URLs, with any CDN in front.
+Database settings belong in `.env`: select MySQL with `PEBRIL_DATABASE_BACKEND=mysql` and supply a private `PEBRIL_MYSQL_DSN`. Optional R2 settings belong in `config.json`. Merge `config.s3.example.json` into existing processing settings, replace the account ID in the endpoint with your Cloudflare account ID, and supply the bucket, exclusive prefix and R2 credentials. The example uses the R2 signing region `auto` and path-style addressing. Standard AWS S3 endpoint domains are rejected. Keep credential-bearing files private to the service user. Images continue through Pebril URLs, with any CDN in front.
 
 Changing configuration does not migrate data. For stopped, backed-up SQLite/local deployments, use `./pebril.sh migrate --source-root PATH --target-root PATH` with separate prepared source and target directories. Verify the target before switching traffic and retain the original matching binary/configuration/data backup for rollback. An unexpected MySQL connection loss requires stopping every old instance before offline `recover-database`.
 

@@ -100,13 +100,19 @@ func tagsRoutes(router *gin.Engine, authentication *auth.Service, service *uploa
 		}
 		c.JSON(200, gin.H{"name": tag.Name, "count": tag.Count})
 	}))
-	router.DELETE("/api/v1/tags/:name", requireSession(authentication, true, func(session auth.Session, c *gin.Context) {
-		if err := service.DB.DeleteTag(c.Request.Context(), session.User.ID, c.Param("name")); err != nil {
+	deleteLibraryTag := requireSession(authentication, true, func(session auth.Session, c *gin.Context) {
+		name, ok := tagNameFromPathOrBody(c)
+		if !ok {
+			return
+		}
+		if err := service.DB.DeleteTag(c.Request.Context(), session.User.ID, name); err != nil {
 			tagError(c, err)
 			return
 		}
 		c.Status(204)
-	}))
+	})
+	router.DELETE("/api/v1/tags", deleteLibraryTag)
+	router.DELETE("/api/v1/tags/:name", deleteLibraryTag)
 	router.GET("/api/v1/images/:id/tags", requireSession(authentication, false, func(session auth.Session, c *gin.Context) {
 		tags, err := service.DB.ImageTags(c.Request.Context(), c.Param("id"), session.User.ID, session.User.Admin)
 		if err != nil {
@@ -139,12 +145,31 @@ func tagsRoutes(router *gin.Engine, authentication *auth.Service, service *uploa
 		}
 		c.JSON(200, gin.H{"tags": imageTagNames(tags)})
 	}))
-	router.DELETE("/api/v1/images/:id/tags/:name", requireSession(authentication, true, func(session auth.Session, c *gin.Context) {
-		tags, err := service.DB.RemoveImageTag(c.Request.Context(), c.Param("id"), session.User.ID, session.User.Admin, c.Param("name"))
+	deleteImageTag := requireSession(authentication, true, func(session auth.Session, c *gin.Context) {
+		name, ok := tagNameFromPathOrBody(c)
+		if !ok {
+			return
+		}
+		tags, err := service.DB.RemoveImageTag(c.Request.Context(), c.Param("id"), session.User.ID, session.User.Admin, name)
 		if err != nil {
 			tagError(c, err)
 			return
 		}
 		c.JSON(200, gin.H{"tags": imageTagNames(tags)})
-	}))
+	})
+	router.DELETE("/api/v1/images/:id/tags", deleteImageTag)
+	router.DELETE("/api/v1/images/:id/tags/:name", deleteImageTag)
+}
+
+// Body-based deletion represents any valid tag name, including names with a slash.
+func tagNameFromPathOrBody(c *gin.Context) (string, bool) {
+	if name := c.Param("name"); name != "" {
+		return name, true
+	}
+	var name string
+	if !accountBody(c, map[string]any{"name": &name}, true) {
+		c.JSON(400, gin.H{"error": "Invalid tag request"})
+		return "", false
+	}
+	return name, true
 }
