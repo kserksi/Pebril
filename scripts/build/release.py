@@ -15,7 +15,7 @@ Built and tested by GitHub Actions. Download the Linux x64 archive and SHA256SUM
 
 
 def verify_package(directory, version, commit):
-    if not re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev', version):
+    if not re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev(?:\.[1-9][0-9]*)?', version):
         raise ValueError('Expected a development VERSION')
     if not re.fullmatch(r'[0-9a-f]{40}', commit):
         raise ValueError('Expected a full source commit')

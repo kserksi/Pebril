@@ -30,7 +30,7 @@ Conversion, public result links, private sharing, and individual gallery managem
 
 ## What is available today?
 
-The development branch is **0.0.11-dev**. It adds private sharing, per-user tags, and upload-time discovery. Development source includes controls in the built-in gallery for visibility, keys, tag management, and timeline filtering. The published [v0.0.11-dev prerelease](https://github.com/kserksi/Pebril/releases/tag/v0.0.11-dev) provides the original APIs and private visitor page. Cloudflare R2 is the supported object store. It uses the S3-compatible API, and limiting provider support to R2 keeps maintenance and compatibility testing within project capacity.
+The development branch is **0.0.11-dev.1**. The built-in gallery provides image visibility controls, owner-managed private keys, personal tag libraries, and upload-time discovery. Cloudflare R2 is the supported object store through its S3-compatible API, with SQLite and MySQL both verified against R2. Restricting provider support to R2 keeps maintenance and compatibility testing within project capacity. Linux x64 development downloads and checksums are available on the [Releases page](https://github.com/kserksi/Pebril/releases).
 
 | Capability | Current status |
 |---|---|
@@ -58,7 +58,7 @@ Official system-package installation and recovery validation remain pending.
 
 The first complete version is intended to connect multi-user image management, modern-format processing, and public/private sharing. Linux binaries support SQLite and MySQL with local storage or Cloudflare R2. Docker, Cloudflare Workers, and optional Windows support remain later directions. See the Roadmap for progress; unfinished work has no new estimated completion dates.
 
-Development versions use `x.y.z-dev`. The first stable release will be `1.0.0`.
+Development versions use `x.y.z-dev`. Follow-up prereleases of the same version add a sequential suffix such as `x.y.z-dev.1`. The first stable release will be `1.0.0`.
 
 ## Run
 

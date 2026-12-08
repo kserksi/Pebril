@@ -28,9 +28,9 @@ def rejected(action, message):
         raise AssertionError('Expected rejection: ' + message)
 
 
-def package(directory, *, dirty=False, wrong_file=False, extra=None):
-    files = {'VERSION': (VERSION + '\n').encode(), 'pebril': b'program',
-             'build.json': json.dumps({'version': VERSION, 'source_commit': COMMIT,
+def package(directory, *, version=VERSION, dirty=False, wrong_file=False, extra=None):
+    files = {'VERSION': (version + '\n').encode(), 'pebril': b'program',
+             'build.json': json.dumps({'version': version, 'source_commit': COMMIT,
                                        'source_dirty': dirty}).encode()}
     inventory = {n: hashlib.sha256(data).hexdigest() for n, data in files.items()}
     files['checksums.json'] = json.dumps(inventory).encode()
@@ -38,7 +38,7 @@ def package(directory, *, dirty=False, wrong_file=False, extra=None):
         files['pebril'] = b'changed program'
     if extra:
         files[extra] = b'extra'
-    name = f'pebril-{VERSION}-linux-amd64-{COMMIT[:12]}'
+    name = f'pebril-{version}-linux-amd64-{COMMIT[:12]}'
     archive = directory / (name + '.tar.gz')
     with tarfile.open(archive, 'w:gz') as target:
         for name_in_archive, data in files.items():
@@ -126,6 +126,12 @@ def main():
         with patch.object(release, 'api', github.api), patch.object(release.subprocess, 'run', github.upload):
             rejected(lambda: release.publish('owner/repo', VERSION, COMMIT, expected, release.DEFAULT_NOTES), 'asset checksum')
             assert github.current['draft'] and not any(m == 'PATCH' for m, _ in github.events)
+        with tempfile.TemporaryDirectory(prefix='refresh-', dir=directory) as refresh:
+            path = Path(refresh)
+            package(path, version='0.0.11-dev.1')
+            assert release.verify_package(path, '0.0.11-dev.1', COMMIT)
+            for invalid in ('0.0.11-dev.0', '0.0.11-dev.01', '0.0.11-dev.1+build'):
+                rejected(lambda: release.verify_package(path, invalid, COMMIT), 'development')
         for status in (403, 404, 500):
             result = subprocess.CompletedProcess([], 1, '', f'gh: failure (HTTP {status})')
             with patch.object(release.subprocess, 'run', return_value=result):
