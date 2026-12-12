@@ -50,13 +50,16 @@ func HandlerWithUploads(version string, manager *config.Manager, database *store
 	accountRoutes(router, authentication, upload)
 	if upload != nil {
 		privateRoutes(router, upload)
+		deletionRoutes(router, authentication, upload)
 	}
 	files, _ := fs.Sub(assets, "web")
-	for _, name := range []string{"index.html", "app.js", "style.css"} {
+	for _, name := range []string{"index.html", "app.js", "style.css", "export.html", "export.js", "export-zip.js"} {
 		name := name
 		route := "/" + name
 		if name == "index.html" {
 			route = "/"
+		} else if name == "export.html" {
+			route = "/account/export"
 		}
 		handler := func(c *gin.Context) {
 			data, err := fs.ReadFile(files, name)
@@ -65,7 +68,7 @@ func HandlerWithUploads(version string, manager *config.Manager, database *store
 				return
 			}
 			kind := "text/html; charset=utf-8"
-			if name == "app.js" {
+			if name == "app.js" || name == "export.js" || name == "export-zip.js" {
 				kind = "text/javascript; charset=utf-8"
 			}
 			if name == "style.css" {

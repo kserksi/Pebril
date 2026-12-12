@@ -19,6 +19,7 @@ import urllib.request
 import zlib
 
 sys.dont_write_bytecode = True
+from smtp_fixture import MailSink
 from test_uploads import Client, ROOT, OUTPUT, png, raster_fixtures, wait_image
 from test_conversion import Inspector, chunk, rgba_png
 
@@ -34,6 +35,11 @@ def wait_for(check, description, timeout=8):
 
 
 def fixture(root, separate_filesystems):
+    with MailSink() as mail:
+        return gallery_fixture(root, separate_filesystems, mail)
+
+
+def gallery_fixture(root, separate_filesystems, mail):
     executable = root / 'pebril'
     shutil.copy2(OUTPUT / 'pebril', executable)
     shutil.copytree(OUTPUT / 'bin', root / 'bin', symlinks=True)
@@ -46,7 +52,7 @@ def fixture(root, separate_filesystems):
     with socket.socket() as reservation:
         reservation.bind(('127.0.0.1', 0))
         port = reservation.getsockname()[1]
-    (root / '.env').write_text(f'PEBRIL_LISTEN=127.0.0.1:{port}\nPEBRIL_DATA_DIR={data}\nPEBRIL_PUBLIC_DIR={public}\n')
+    (root / '.env').write_text(f'PEBRIL_LISTEN=127.0.0.1:{port}\nPEBRIL_DATA_DIR={data}\nPEBRIL_PUBLIC_DIR={public}\n' + mail.deployment_settings())
     env = {key: value for key, value in os.environ.items() if not key.startswith('PEBRIL_')}
     env['PEBRIL_AVIF'] = 'true'
     capability = json.loads(subprocess.check_output([str(executable), 'check'], cwd='/', env=env, timeout=180))
@@ -141,8 +147,8 @@ def fixture(root, separate_filesystems):
         with (root / 'server.log').open('w+') as log:
             start(log)
             admin.request('/api/v1/initialize', 'POST', {'username': secrets.token_hex(8), 'password': secrets.token_urlsafe(24)})
-            owner.request('/api/v1/register', 'POST', {'username': secrets.token_hex(8), 'password': secrets.token_urlsafe(24)})
-            other.request('/api/v1/register', 'POST', {'username': secrets.token_hex(8), 'password': secrets.token_urlsafe(24)})
+            mail.register(owner, {'username': secrets.token_hex(8), 'password': secrets.token_urlsafe(24)})
+            mail.register(other, {'username': secrets.token_hex(8), 'password': secrets.token_urlsafe(24)})
             owner_id = owner.request('/api/v1/account')[0]['user']['id']
             token = owner.request('/api/v1/upload-token', 'POST', expected=201)[0]['token']
             first = wait_image(owner, owner.upload(fixtures['png'])['id'])

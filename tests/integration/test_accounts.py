@@ -13,6 +13,7 @@ import tempfile
 import time
 import urllib.request
 
+from smtp_fixture import MailSink
 from test_uploads import Client, png, wait_image
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +22,7 @@ OUTPUT = Path(os.environ.get('PEBRIL_TEST_OUTPUT', str(ROOT / 'dist')))
 
 def main():
     (ROOT / '.build').mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='accounts-', dir=ROOT / '.build') as temporary:
+    with MailSink() as mail, tempfile.TemporaryDirectory(prefix='accounts-', dir=ROOT / '.build') as temporary:
         root = Path(temporary)
         executable = root / 'pebril'
         shutil.copy2(OUTPUT / 'pebril', executable)
@@ -31,7 +32,7 @@ def main():
         with socket.socket() as reserved:
             reserved.bind(('127.0.0.1', 0))
             port = reserved.getsockname()[1]
-        (root / '.env').write_text(f'PEBRIL_LISTEN=127.0.0.1:{port}\n')
+        (root / '.env').write_text(f'PEBRIL_LISTEN=127.0.0.1:{port}\n' + mail.deployment_settings())
         environment = {key: value for key, value in os.environ.items() if not key.startswith('PEBRIL_')}
         origin = f'http://127.0.0.1:{port}'
         database = root / 'data/db/pebril.db'
@@ -68,9 +69,9 @@ def main():
                 admin, member, second = Client(origin), Client(origin), Client(origin)
                 admin_credentials = {'username': secrets.token_hex(8), 'password': secrets.token_urlsafe(24)}
                 member_credentials = {'username': secrets.token_hex(8), 'password': secrets.token_urlsafe(24)}
-                member.request('/api/v1/register', 'POST', member_credentials, expected=409)
+                mail.start_registration(member, member_credentials, expected=409)
                 admin_user = admin.request('/api/v1/initialize', 'POST', admin_credentials)[0]['user']
-                user = member.request('/api/v1/register', 'POST', member_credentials)[0]['user']
+                user = mail.register(member, member_credentials)[0]['user']
                 assert not user['admin'] and user['status'] == 'active' and user['quota'] == 1 << 30
                 second.request('/api/v1/login', 'POST', member_credentials)
                 member.request('/api/v1/admin/users', expected=403)

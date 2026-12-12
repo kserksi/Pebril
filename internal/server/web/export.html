@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <title>Account image export</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/export.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Account image export</h1>
+    <p>Download your images as a ZIP archive during the 72-hour export window.</p>
+    <form id="export-login" hidden>
+      <label for="export-username">Username</label>
+      <input id="export-username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <label for="export-password">Password</label>
+      <input id="export-password" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in to export</button>
+    </form>
+    <section id="export-actions" aria-labelledby="export-actions-title" hidden>
+      <h2 id="export-actions-title">Download images</h2>
+      <p>Available until <time id="export-expiry"></time>. Archives remaining: <strong id="export-remaining"></strong>.</p>
+      <button id="export-start" type="button">Build ZIP</button>
+      <button id="export-disk" type="button" hidden>Save large ZIP to disk</button>
+      <p id="export-limit">Archives over 256 MiB require saving directly to disk in a supported browser.</p>
+      <progress id="export-progress" aria-label="Images archived" hidden></progress>
+      <button id="export-cancel" type="button" hidden>Cancel</button>
+      <button id="export-confirm" type="button" hidden>Retry confirmation</button>
+      <p><a id="export-download" download="pebril-images.zip" hidden>Download completed ZIP</a></p>
+    </section>
+    <p id="export-status" role="status" aria-live="polite"></p>
+    <noscript><p>JavaScript is required to create the ZIP archive.</p></noscript>
+  </main>
+</body>
+</html>

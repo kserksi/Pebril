@@ -101,8 +101,22 @@ func administrationRoutes(router *gin.Engine, service *auth.Service) {
 			return
 		}
 		var password string
-		if !accountBody(c, map[string]any{"password": &password}, true) {
+		var sendEmail bool
+		if !accountBody(c, map[string]any{"password": &password, "send_email": &sendEmail}, false) || password == "" {
 			c.JSON(400, gin.H{"error": "Invalid account request"})
+			return
+		}
+		if sendEmail {
+			user, sent, err := service.ResetPasswordAndMail(c.Request.Context(), session.User.ID, id, password)
+			if errors.Is(err, auth.ErrMailUnavailable) || errors.Is(err, auth.ErrEmailPrimary) {
+				emailError(c, err)
+				return
+			}
+			if err != nil {
+				administrationError(c, err)
+				return
+			}
+			c.JSON(200, gin.H{"user": administrationUser(user), "email_sent": sent})
 			return
 		}
 		user, err := service.ResetPassword(session.User.ID, id, password)

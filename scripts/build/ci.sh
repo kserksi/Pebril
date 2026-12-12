@@ -29,6 +29,7 @@ node tests/web/test_uploads.mjs
 node tests/web/test_recovery.mjs
 node tests/web/test_accounts.mjs
 node tests/web/test_gallery.mjs
+node tests/web/test_export.mjs
 python3 tests/packaging/test_ci.py
 python3 tests/packaging/test_release.py
 python3 tests/integration/test_bootstrap.py

@@ -24,7 +24,7 @@ import (
 type table struct {
 	name, columns, order string
 	binary               map[string]bool
-	numbers              map[string]bool
+	numbers, nullable    map[string]bool
 }
 
 var tables = []table{
@@ -36,6 +36,10 @@ var tables = []table{
 	{name: "image_keys", columns: "image_id,hash,generation,created_at,expires_at,lifetime_ms", order: "image_id", numbers: map[string]bool{"generation": true, "created_at": true, "expires_at": true, "lifetime_ms": true}},
 	{name: "tags", columns: "id,user_id,name,created_at", order: "id", numbers: map[string]bool{"id": true, "user_id": true, "created_at": true}},
 	{name: "image_tags", columns: "image_id,tag_id", order: "image_id,tag_id", numbers: map[string]bool{"tag_id": true}},
+	{name: "account_emails", columns: "address,user_id,primary_owner", order: "address", numbers: map[string]bool{"user_id": true, "primary_owner": true}, nullable: map[string]bool{"primary_owner": true}},
+	{name: "account_deletions", columns: "user_id,previous_status,expires,completed", order: "user_id", numbers: map[string]bool{"user_id": true, "expires": true, "completed": true}},
+	{name: "export_sessions", columns: "hash,user_id,csrf", order: "hash", numbers: map[string]bool{"user_id": true}},
+	{name: "export_attempts", columns: "id,user_id,session_hash,state,lease_until", order: "id", numbers: map[string]bool{"user_id": true, "lease_until": true}},
 }
 
 type content struct {
@@ -66,6 +70,12 @@ func readTables(db *sql.DB, version int) ([][][]any, error) {
 		if version < 6 && (t.name == "image_keys" || t.name == "tags" || t.name == "image_tags") {
 			continue
 		}
+		switch t.name {
+		case "account_emails", "account_deletions", "export_sessions", "export_attempts":
+			if version < 7 {
+				continue
+			}
+		}
 		columns := t.columns
 		if t.name == "images" {
 			if version < 6 {
@@ -92,6 +102,9 @@ func readTables(db *sql.DB, version int) ([][][]any, error) {
 			}
 			for i, name := range names {
 				if values[i] == nil {
+					if t.nullable[name] {
+						continue
+					}
 					rows.Close()
 					return nil, errors.New("Migration encountered an unexpected null record value")
 				}
@@ -419,7 +432,7 @@ func Run(ctx context.Context, options Options) (err error) {
 			_ = save(path, state)
 		}
 	}()
-	current, err := readTables(destination.DB, 6)
+	current, err := readTables(destination.DB, 7)
 	if err != nil {
 		return err
 	}
@@ -480,7 +493,7 @@ func Run(ctx context.Context, options Options) (err error) {
 	if err = progress("verifying"); err != nil {
 		return err
 	}
-	copied, err := readTables(destination.DB, 6)
+	copied, err := readTables(destination.DB, 7)
 	if err != nil {
 		return err
 	}

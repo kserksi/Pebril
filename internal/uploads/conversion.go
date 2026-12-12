@@ -332,7 +332,7 @@ func (s *Service) PublicFile(id string, cover bool) (store.Image, store.ImageFil
 		return image, store.ImageFile{}, os.ErrNotExist
 	}
 	var status string
-	if err = s.DB.DB.QueryRow("SELECT status FROM users WHERE id=?", image.UserID).Scan(&status); err != nil || status == "deleted" {
+	if err := s.DB.DB.QueryRow("SELECT status FROM users WHERE id=?", image.UserID).Scan(&status); err != nil || (status != "active" && status != "banned") {
 		return image, store.ImageFile{}, os.ErrNotExist
 	}
 	role := "result"

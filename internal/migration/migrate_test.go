@@ -89,6 +89,11 @@ func sourceFixture(t *testing.T, version int) (config.Deployment, [][][]any) {
 	if _, err = database.DB.Exec("INSERT INTO upload_tokens(user_id,hash) VALUES(1,'token-hash')"); err != nil {
 		t.Fatal(err)
 	}
+	if version < 7 {
+		if _, err = database.DB.Exec("DROP TABLE export_attempts; DROP TABLE export_sessions; DROP TABLE expired_objects; DROP TABLE account_deletions; DROP TABLE email_challenges; DROP TABLE email_rate_limits; DROP TABLE account_emails; DELETE FROM schema_migrations WHERE version=7"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if version < 6 {
 		if _, err = database.DB.Exec("DROP TABLE image_tags; DROP TABLE tags; DROP TABLE image_keys; DROP INDEX images_user_time; ALTER TABLE images DROP COLUMN visibility; DELETE FROM schema_migrations WHERE version=6"); err != nil {
 			t.Fatal(err)

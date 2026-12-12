@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 
@@ -24,21 +25,7 @@ func (s *Service) Register(username, password string) (store.User, error) {
 		return store.User{}, err
 	}
 	defer tx.Rollback()
-	var admins int
-	if err = tx.QueryRow("SELECT count(*) FROM users WHERE admin=1").Scan(&admins); err != nil {
-		return store.User{}, err
-	}
-	if admins != 1 {
-		return store.User{}, ErrNotInitialized
-	}
-	result, err := tx.Exec("INSERT INTO users(username,password,quota) VALUES(?,?,?)", username, hash, store.DefaultQuota)
-	if err != nil {
-		if store.IsUnique(err) {
-			return store.User{}, ErrUsernameTaken
-		}
-		return store.User{}, err
-	}
-	id, err := result.LastInsertId()
+	id, err := registerAccount(tx, username, hash)
 	if err != nil {
 		return store.User{}, err
 	}
@@ -46,6 +33,24 @@ func (s *Service) Register(username, password string) (store.User, error) {
 		return store.User{}, err
 	}
 	return s.DB.User(id)
+}
+
+func registerAccount(tx *sql.Tx, username string, hash []byte) (int64, error) {
+	var admins int
+	if err := tx.QueryRow("SELECT count(*) FROM users WHERE admin=1").Scan(&admins); err != nil {
+		return 0, err
+	}
+	if admins != 1 {
+		return 0, ErrNotInitialized
+	}
+	result, err := tx.Exec("INSERT INTO users(username,password,quota) VALUES(?,?,?)", username, hash, store.DefaultQuota)
+	if err != nil {
+		if store.IsUnique(err) {
+			return 0, ErrUsernameTaken
+		}
+		return 0, err
+	}
+	return result.LastInsertId()
 }
 
 func passwordHash(password string) ([]byte, error) {
@@ -56,26 +61,53 @@ func passwordHash(password string) ([]byte, error) {
 }
 
 func (s *Service) ResetPassword(actor, target int64, password string) (store.User, error) {
+	user, _, err := s.resetPassword(actor, target, password, false)
+	return user, err
+}
+
+func (s *Service) ResetPasswordAndMail(ctx context.Context, actor, target int64, password string) (store.User, bool, error) {
+	if s.Mail == nil {
+		return store.User{}, false, ErrMailUnavailable
+	}
+	user, recipient, err := s.resetPassword(actor, target, password, true)
+	if err != nil {
+		return store.User{}, false, err
+	}
+	emailErr := s.Mail.Send(ctx, recipient, "Pebril password reset", "Your Pebril administrator reset your password.\r\n\r\nNew password: "+password+"\r\n\r\nSign in and change this password promptly.\r\n")
+	return user, emailErr == nil, nil
+}
+
+func (s *Service) resetPassword(actor, target int64, password string, email bool) (store.User, string, error) {
 	hash, err := passwordHash(password)
 	if err != nil {
-		return store.User{}, err
+		return store.User{}, "", err
 	}
 	tx, err := s.DB.DB.Begin()
 	if err != nil {
-		return store.User{}, err
+		return store.User{}, "", err
 	}
 	defer tx.Rollback()
 	user, err := store.ManagedUser(tx, actor, target)
 	if err != nil {
-		return store.User{}, err
+		return store.User{}, "", err
+	}
+	var recipient string
+	if email {
+		recipient, err = primaryEmail(tx, target)
+		if err != nil {
+			return store.User{}, "", err
+		}
+		if recipient == "" {
+			return store.User{}, "", ErrEmailPrimary
+		}
 	}
 	if err = replacePassword(tx, user.ID, hash); err != nil {
-		return store.User{}, err
+		return store.User{}, "", err
 	}
 	if err = tx.Commit(); err != nil {
-		return store.User{}, err
+		return store.User{}, "", err
 	}
-	return user, nil
+	return user, recipient, nil
 }
 
 // ResetAdministrator is only called by the offline, database-locked recovery command.
@@ -113,6 +145,9 @@ func replacePassword(tx *sql.Tx, user int64, hash []byte) error {
 	if _, err := tx.Exec("DELETE FROM sessions WHERE user_id=?", user); err != nil {
 		return err
 	}
-	_, err := tx.Exec("DELETE FROM upload_tokens WHERE user_id=?", user)
+	if _, err := tx.Exec("DELETE FROM upload_tokens WHERE user_id=?", user); err != nil {
+		return err
+	}
+	_, err := tx.Exec("DELETE FROM email_challenges WHERE user_id=?", user)
 	return err
 }

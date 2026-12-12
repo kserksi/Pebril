@@ -2,10 +2,9 @@ package uploads
 
 import (
 	"context"
-	"github.com/kserksi/Pebril/internal/objectstore"
 	"os"
-	"path/filepath"
 
+	"github.com/kserksi/Pebril/internal/objectstore"
 	"github.com/kserksi/Pebril/internal/store"
 )
 
@@ -19,18 +18,9 @@ func (s *Service) Delete(id string, user int64, admin bool) error {
 	s.objects.Lock()
 	s.lifecycle.Lock()
 	hashes, err := s.DB.DeleteImage(id, user, admin)
-	var receiving, converting <-chan struct{}
-	var upload *uploadJob
+	var stopped []stoppedTask
 	if err == nil {
-		if job := s.uploads[id]; job != nil {
-			job.cancel()
-			receiving, upload = job.done, job
-		}
-		if job := s.queue.jobs[id]; job != nil {
-			job.stopping = true
-			job.cancel()
-			converting = job.done
-		}
+		stopped = s.cancelTasksLocked([]string{id})
 	}
 	s.lifecycle.Unlock()
 	s.objects.Unlock()
@@ -38,28 +28,13 @@ func (s *Service) Delete(id string, user int64, admin bool) error {
 	if err != nil {
 		return err
 	}
-	if upload != nil {
-		upload.reception.Lock()
-		if upload.closeSource != nil {
-			_ = upload.closeSource()
-		}
-		upload.reception.Unlock()
-	}
-	if receiving != nil {
-		<-receiving
-	}
-	if converting != nil {
-		<-converting
-	}
+	reapTasks(stopped)
 	s.objects.Lock()
 	defer s.objects.Unlock()
 	for _, hash := range hashes {
 		s.collectObject(hash)
 	}
-	if err = os.RemoveAll(s.scratch(id)); err != nil {
-		return err
-	}
-	return os.RemoveAll(filepath.Join(s.conversionsDir(), id))
+	return s.removeTaskScratch(id)
 }
 
 func (s *Service) OpenOriginal(ctx context.Context, id string, user int64, admin bool) (store.Image, store.ImageFile, objectstore.File, error) {

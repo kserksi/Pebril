@@ -51,6 +51,159 @@ const galleryDetail = document.querySelector('#gallery-detail');
 let uploading = false;
 let accountRefreshing = false;
 let signingOut = false;
+
+let emailAvailable = false;
+let registrationChallenge = '';
+let emailOpen = '';
+let emailRevision = 0;
+let emailChallenge = null;
+const emailInput = id => document.querySelector('#email-' + id);
+const emailPanel = emailInput('panel');
+const emailForm = emailInput('form');
+
+function showField(label, input, show, required = show) {
+  label.hidden = !show;
+  input.disabled = !show;
+  input.required = required;
+}
+function registrationFields() {
+  const address = document.querySelector('#account-form input[name="email"]');
+  const code = document.querySelector('#account-form input[name="code"]');
+  showField(document.querySelector('#register-email-label'), address, registering);
+  showField(document.querySelector('#register-code-label'), code, registering && Boolean(registrationChallenge));
+  address.readOnly = Boolean(registrationChallenge);
+  document.querySelector('#account-form input[name="username"]').readOnly = Boolean(registrationChallenge);
+  document.querySelector('#register-resend').hidden = !registering || !registrationChallenge;
+}
+async function sendRegistrationCode(username, email) {
+  const value = await api('email/register/start', 'POST', {username, email});
+  if (!registering) return;
+  registrationChallenge = value.challenge;
+  document.querySelector('#account-form input[name="code"]').value = '';
+  renderAccountMode();
+  accountStatus.textContent = 'Enter the verification code sent to your primary email.';
+}
+document.querySelector('#register-resend').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  const {username, email} = Object.fromEntries(new FormData(form));
+  button.disabled = true;
+  try { await sendRegistrationCode(username, email); }
+  catch (error) { accountStatus.textContent = error.message; }
+  finally { button.disabled = false; }
+});
+
+function closeEmailPanel() {
+  emailRevision++;
+  if (emailOpen) emailForm.reset();
+  emailOpen = '';
+  emailChallenge = null;
+  emailPanel.hidden = true;
+  emailInput('addresses').replaceChildren();
+  emailInput('status').textContent = '';
+  emailInput('submit').disabled = false;
+}
+function emailPurpose() {
+  return emailOpen === 'recover' ? 'recover' : emailInput('operation').value;
+}
+function renderEmailForm() {
+  const purpose = emailPurpose();
+  const pending = Boolean(emailChallenge);
+  const alternate = purpose === 'password' && emailInput('use-auxiliary').checked;
+  const named = purpose === 'recover' || alternate;
+  emailInput('title').textContent = purpose === 'recover' ? 'Recover your password' : 'Email and password settings';
+  showField(emailInput('operation-label'), emailInput('operation'), !pending && emailOpen !== 'recover', false);
+  showField(emailInput('use-auxiliary-label'), emailInput('use-auxiliary'), !pending && purpose === 'password', false);
+  showField(emailInput('username-label'), emailInput('username'), !pending && named);
+  showField(emailInput('address-label'), emailInput('address'), !pending && (purpose !== 'password' || alternate));
+  showField(emailInput('current-password-label'), emailInput('current-password'), purpose === 'bind-primary' && pending);
+  showField(emailInput('code-label'), emailInput('code'), pending);
+  showField(emailInput('second-code-label'), emailInput('second-code'), Boolean(emailChallenge?.second_code));
+  showField(emailInput('password-label'), emailInput('password'), pending && (purpose === 'password' || purpose === 'recover'));
+  emailInput('address-caption').textContent = alternate ? 'Verified auxiliary email' : purpose === 'recover' ? 'Verified primary email' : 'Email address';
+  emailInput('code-caption').textContent = emailChallenge?.second_code ? 'Current primary email code' : 'Verification code';
+  emailInput('submit').textContent = pending ? 'Verify and continue' : 'Send verification code';
+  emailInput('resend').hidden = !pending;
+}
+emailInput('operation').addEventListener('change', renderEmailForm);
+emailInput('use-auxiliary').addEventListener('change', renderEmailForm);
+emailInput('close').addEventListener('click', closeEmailPanel);
+document.querySelector('#forgot-password').addEventListener('click', () => {
+  closeEmailPanel();
+  emailOpen = 'recover';
+  emailPanel.hidden = false;
+  renderEmailForm();
+});
+emailInput('settings').addEventListener('click', async () => {
+  closeEmailPanel();
+  const revision = emailRevision;
+  emailOpen = 'settings';
+  emailPanel.hidden = false;
+  emailInput('status').textContent = 'Loading verified addresses...';
+  const submit = emailInput('submit');
+  submit.disabled = true;
+  try {
+    const {emails} = await api('account/emails');
+    if (revision !== emailRevision) return;
+    const list = emails.map(email => {
+      const item = document.createElement('li');
+      item.textContent = (email.primary ? 'Primary: ' : 'Auxiliary: ') + email.address;
+      return item;
+    });
+    const primary = emails.some(email => email.primary);
+    const operation = emailInput('operation');
+    operation.value = primary ? 'password' : 'bind-primary';
+    for (const option of operation.options) option.disabled = primary === (option.value === 'bind-primary');
+    emailInput('addresses').replaceChildren(...list);
+    emailInput('status').textContent = primary ? '' : 'Bind a primary email before managing auxiliary addresses or changing your password.';
+    submit.disabled = false;
+  } catch (error) {
+    if (revision === emailRevision) emailInput('status').textContent = error.message;
+  }
+  if (revision === emailRevision) renderEmailForm();
+});
+emailInput('resend').addEventListener('click', () => {
+  emailChallenge = null;
+  emailInput('status').textContent = 'Review the email address and request another code.';
+  renderEmailForm();
+});
+emailForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const purpose = emailPurpose();
+  const submit = emailInput('submit');
+  const revision = emailRevision;
+  submit.disabled = true;
+  try {
+    if (!emailChallenge) {
+      const input = {};
+      for (const [key, name] of [['username', 'username'], ['email', 'address']]) {
+        const field = emailInput(name);
+        if (!field.disabled) input[key] = field.value;
+      }
+      const value = await api('email/' + purpose + '/start', 'POST', input);
+      if (revision !== emailRevision) return;
+      emailChallenge = value;
+      emailInput('current-password').value = '';
+      emailInput('code').value = '';
+      emailInput('second-code').value = '';
+      emailInput('status').textContent = purpose === 'recover' ? 'If your username and primary email match, a verification code has been sent.' : 'Enter the verification code sent by email.';
+      renderEmailForm();
+      return;
+    }
+    const input = {challenge: emailChallenge.challenge, code: emailInput('code').value};
+    if (emailChallenge.second_code) input.second_code = emailInput('second-code').value;
+    if (purpose === 'bind-primary') input.password = emailInput('current-password').value;
+    else if (!emailInput('password').disabled) input.password = emailInput('password').value;
+    await api('email/' + purpose + '/finish', 'POST', input);
+    if (revision !== emailRevision) return;
+    closeEmailPanel();
+    if (purpose === 'password') await loadAccount();
+    accountStatus.textContent = purpose === 'password' || purpose === 'recover' ? 'Password updated. Sign in with your new password.' : 'Verified email settings saved.';
+  } catch (error) {
+    if (revision === emailRevision) emailInput('status').textContent = error.message;
+  } finally {
+    if (revision === emailRevision) submit.disabled = false;
+  }
+});
 async function api(path, method = 'GET', data) {
   const revision = sessionRevision;
   const authenticated = Boolean(account);
@@ -78,10 +231,13 @@ async function loadAccount(refreshLists = true) {
 function applyAccount(value) {
   const previousID=account?.id;
   const next = value.user || null;
+  emailAvailable = value.email_available ?? emailAvailable;
   if (previousID !== next?.id) savePending();
   account = next;
   if(previousID!==account?.id) {
     sessionRevision++;
+    closeEmailPanel();
+    registrationChallenge = '';
     clearAdmin();
     clearGallery();
     for (const row of [...results, ...historyRows]) { row.deleted = true; row.request?.abort?.(); }
@@ -100,9 +256,14 @@ function applyAccount(value) {
   csrf = value.csrf || '';
   initializing = !value.initialized;
   accountStatus.textContent = account ? `Signed in as ${account.username}. Status: ${account.status || 'active'}. Storage: ${account.used} / ${account.quota} bytes.${account.status === 'banned' ? ' New uploads are disabled.' : ''}` : initializing ? 'Create the only administrator to initialize this site.' : 'Sign in or create an account to upload images.';
+  if (!account && !initializing && !emailAvailable) accountStatus.textContent = 'Sign in. New registration is paused until the administrator configures email.';
   accountStatus.className = account?.status === 'banned' ? 'error' : '';
   form.hidden = Boolean(account);
-  if (initializing || account) registering = false;
+  if (initializing || account || !emailAvailable) registering = false;
+  document.querySelector('#forgot-password').hidden = Boolean(account) || initializing || !emailAvailable;
+  emailInput('settings').hidden = account?.status !== 'active' || !emailAvailable;
+  if (emailOpen === 'settings' && emailInput('settings').hidden) closeEmailPanel();
+  document.querySelector('#deletion-export').hidden = Boolean(account) || initializing;
   renderAccountMode();
   for (const id of ['logout','token-controls','upload-section']) document.querySelector(`#${id}`).hidden = !account;
   const uploadBlocked = !account || account.status === 'banned' || String(account.quota) === '0';
@@ -128,13 +289,16 @@ async function refreshAccount() {
 setInterval(() => { if (!document.hidden) refreshAccount(); }, 5000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAccount(); });
 function renderAccountMode() {
-  document.querySelector('#account-submit').textContent = initializing ? 'Create administrator' : registering ? 'Register' : 'Sign in';
-  document.querySelector('#account-mode').hidden = initializing || Boolean(account);
+  document.querySelector('#account-submit').textContent = initializing ? 'Create administrator' : registering ? (registrationChallenge ? 'Register' : 'Send verification code') : 'Sign in';
+  document.querySelector('#account-mode').hidden = initializing || Boolean(account) || !emailAvailable;
   document.querySelector('#account-mode').textContent = registering ? 'Use an existing account' : 'Create an account';
   document.querySelector('#account-form input[name="password"]').autocomplete = initializing || registering ? 'new-password' : 'current-password';
+  registrationFields();
 }
 document.querySelector('#account-mode').addEventListener('click', () => {
   registering = !registering;
+  registrationChallenge = '';
+  closeEmailPanel();
   form.reset();
   renderAccountMode();
 });
@@ -145,7 +309,19 @@ function showLoginWarnings(value) {
 }
 form.addEventListener('submit', async event => {
   event.preventDefault(); const button = document.querySelector('#account-submit'); button.disabled = true;
-  try {const value=await api(initializing ? 'initialize' : registering ? 'register' : 'login', 'POST', Object.fromEntries(new FormData(form))); form.reset(); await loadAccount(); showLoginWarnings(value);}
+  try {
+    const {username, email, password, code} = Object.fromEntries(new FormData(form));
+    if (registering && !registrationChallenge) {
+      await sendRegistrationCode(username, email);
+      return;
+    }
+    const path = initializing ? 'initialize' : registering ? 'register' : 'login';
+    const data = registering ? {challenge: registrationChallenge, code, password} : {username, password};
+    const value = await api(path, 'POST', data);
+    form.reset();
+    await loadAccount();
+    showLoginWarnings(value);
+  }
   catch (error) {accountStatus.textContent = error.message;}
   finally {button.disabled = false;}
 });
@@ -217,14 +393,39 @@ function userRow(user, revision) {
     if (!current()) return;
     button.disabled = true;
     try {
-      await api(`admin/users/${user.id}${suffix}`, method, data);
+      const value = await api(`admin/users/${user.id}${suffix}`, method, data);
       if (!current()) return;
       await loadUsers();
-      if (current()) document.querySelector('#admin-status').textContent = `${user.username}: ${suffix ? 'Password reset. Share the new password outside Pebril.' : 'Account updated.'}`;
+      let message = 'Account updated.';
+      if (suffix) message = 'Password reset. Share the new password outside Pebril.';
+      if (value.email_sent === true) message = 'Password reset and emailed to the verified primary address.';
+      if (value.email_sent === false) message = 'Password reset. Delivery failed. Share the new password outside Pebril.';
+      if (current()) document.querySelector('#admin-status').textContent = `${user.username}: ${message}`;
     } catch (error) {
       if (current()) document.querySelector('#admin-status').textContent = error.message;
     } finally { button.disabled = false; }
   }
+  const lifecycle = document.createElement('button');
+  lifecycle.type = 'button';
+  const deleted = user.status === 'deleted';
+  lifecycle.textContent = deleted ? 'Restore account' : 'Delete account';
+  lifecycle.addEventListener('click', async () => {
+    if (!current()) return;
+    if (!deleted && !confirm('Delete this account? Uploads and existing permissions will be revoked. The account can be restored for 72 hours.')) return;
+    lifecycle.disabled = true;
+    try {
+      const route = `users/${user.id}/account`;
+      await api(deleted ? route + '/restore' : route, deleted ? 'POST' : 'DELETE');
+      if (current()) await loadUsers();
+    } catch (error) {
+      if (current()) document.querySelector('#admin-status').textContent = error.message;
+    } finally { lifecycle.disabled = false; }
+  });
+  if (deleted) {
+    row.append(lifecycle);
+    return row;
+  }
+  if (user.status === 'expiring') return row;
   const status = document.createElement('button');
   status.type = 'button';
   status.textContent = user.status === 'banned' ? 'Unban user' : 'Ban user';
@@ -273,20 +474,27 @@ function userRow(user, revision) {
   confirmLabel.append(confirmation);
   const reset = document.createElement('button');
   reset.type = 'submit'; reset.textContent = 'Reset password';
-  passwordForm.append(passwordLabel, confirmLabel, reset);
+  const sendMailLabel = document.createElement('label');
+  const sendMail = document.createElement('input');
+  sendMail.type = 'checkbox';
+  sendMailLabel.hidden = !emailAvailable;
+  sendMail.disabled = !emailAvailable;
+  sendMailLabel.append(sendMail, ' Email the new password to the verified primary address');
+  passwordForm.append(passwordLabel, confirmLabel, reset, sendMailLabel);
   passwordForm.addEventListener('submit', event => {
     event.preventDefault();
     if (!current()) { passwordForm.reset(); return; }
     const value = password.value;
     const matches = value !== '' && value === confirmation.value;
+    const sendEmail = emailAvailable && sendMail.checked;
     passwordForm.reset();
     if (!matches) {
       document.querySelector('#admin-status').textContent = 'Enter and confirm the same new password.';
       return;
     }
-    return update(reset, '/password', 'POST', {password: value});
+    return update(reset, '/password', 'POST', sendEmail ? {password: value, send_email: true} : {password: value});
   });
-  row.append(passwordForm);
+  row.append(passwordForm, lifecycle);
   return row;
 }
 document.querySelector('#refresh-users').addEventListener('click', loadUsers);

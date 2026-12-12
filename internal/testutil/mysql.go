@@ -6,6 +6,7 @@ import (
 	"github.com/joho/godotenv"
 	"github.com/kserksi/Pebril/internal/config"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -62,14 +63,14 @@ func MySQLDeployment(t *testing.T, d config.Deployment, lane string) config.Depl
 			t.Error(e)
 		}
 		rows.Close()
-		owned := map[string]bool{"image_tags": true, "tags": true, "image_keys": true, "image_files": true, "images": true, "sessions": true, "upload_tokens": true, "users": true, "object_keys": true, "deployment": true, "schema_migrations": true}
+		owned := []string{"expired_objects", "export_attempts", "export_sessions", "account_deletions", "email_challenges", "email_rate_limits", "account_emails", "image_tags", "tags", "image_keys", "image_files", "images", "sessions", "upload_tokens", "users", "object_keys", "deployment", "schema_migrations"}
 		for _, name := range tables {
-			if !owned[name] {
+			if !slices.Contains(owned, name) {
 				t.Error("Unknown table; refusing fixture cleanup")
 				return
 			}
 		}
-		for _, name := range []string{"image_tags", "tags", "image_keys", "image_files", "images", "sessions", "upload_tokens", "users", "object_keys", "deployment", "schema_migrations"} {
+		for _, name := range owned {
 			if _, e = control.Exec("DROP TABLE IF EXISTS " + name); e != nil {
 				t.Error(e)
 			}

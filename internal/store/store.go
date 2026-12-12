@@ -100,8 +100,8 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return fail(err)
 	}
-	if version > 6 {
-		return fail(fmt.Errorf("Database schema version %d exceeds supported version 6", version))
+	if version > 7 {
+		return fail(fmt.Errorf("Database schema version %d exceeds supported version 7", version))
 	}
 	if version == 0 {
 		_, err = tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(1,?)`, time.Now().UTC().UnixMilli())
@@ -172,6 +172,16 @@ CREATE TABLE image_tags(image_id TEXT NOT NULL REFERENCES images(id) ON DELETE C
 CREATE INDEX image_tags_tag ON image_tags(tag_id);
 CREATE INDEX images_user_time ON images(user_id,created_at DESC,id DESC);
 INSERT INTO schema_migrations(version,applied_at) VALUES(6,?)`, time.Now().UTC().UnixMilli()); err != nil {
+			return fail(err)
+		}
+	}
+	if version < 7 {
+		for _, statement := range schema7Statements(false) {
+			if _, err = tx.Exec(statement); err != nil {
+				return fail(err)
+			}
+		}
+		if _, err = tx.Exec("INSERT INTO schema_migrations(version,applied_at) VALUES(7,?)", time.Now().UTC().UnixMilli()); err != nil {
 			return fail(err)
 		}
 	}

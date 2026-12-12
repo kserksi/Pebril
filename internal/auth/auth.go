@@ -26,8 +26,10 @@ var ErrInitialized = errors.New("Site is already initialized")
 var ErrInput = errors.New("Username must contain 1 to 64 bytes without surrounding whitespace or control characters; password must contain 1 to 72 bytes")
 
 type Service struct {
-	DB    *store.Store
-	dummy []byte
+	DB      *store.Store
+	Mail    Mailer
+	dummy   []byte
+	codeKey string
 }
 type Session struct {
 	User    store.User
@@ -42,7 +44,7 @@ func New(db *store.Store) (*Service, error) {
 		return nil, err
 	}
 	dummy, err := bcrypt.GenerateFromPassword([]byte(random), PasswordCost)
-	return &Service{DB: db, dummy: dummy}, err
+	return &Service{DB: db, dummy: dummy, codeKey: random}, err
 }
 func Secret() (string, error) {
 	var bytes [32]byte
@@ -174,7 +176,7 @@ func (s *Service) Session(token string) (Session, error) {
 	var id, expires int64
 	var csrf, status string
 	err := s.DB.DB.QueryRow("SELECT s.user_id,s.csrf,s.expires,u.status FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.hash=? AND s.expires>?", Digest(token), time.Now().UnixMilli()).Scan(&id, &csrf, &expires, &status)
-	if err != nil || status == "deleted" {
+	if err != nil || status != "active" && status != "banned" {
 		return Session{}, ErrCredentials
 	}
 	user, err := s.DB.User(id)
@@ -189,7 +191,7 @@ func (s *Service) IssueToken(session Session) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	query := "INSERT INTO upload_tokens(user_id,hash) SELECT s.user_id,? FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.hash=? AND s.user_id=? AND s.expires>? AND u.status!='deleted' ON CONFLICT(user_id) DO UPDATE SET hash=excluded.hash"
+	query := "INSERT INTO upload_tokens(user_id,hash) SELECT s.user_id,? FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.hash=? AND s.user_id=? AND s.expires>? AND u.status IN ('active','banned') ON CONFLICT(user_id) DO UPDATE SET hash=excluded.hash"
 	if s.DB.Backend() == "mysql" {
 		query = strings.ReplaceAll(query, "ON CONFLICT(user_id) DO UPDATE SET hash=excluded.hash", "ON DUPLICATE KEY UPDATE hash=VALUES(hash)")
 	}

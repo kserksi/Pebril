@@ -45,7 +45,7 @@ func ManagedUser(tx *sql.Tx, actor, target int64) (User, error) {
 	if err != nil {
 		return User{}, err
 	}
-	if user.Admin || user.Status == "deleted" {
+	if user.Admin || user.Status != "active" && user.Status != "banned" {
 		return User{}, ErrAccountPermission
 	}
 	return user, nil

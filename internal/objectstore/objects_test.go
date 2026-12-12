@@ -377,3 +377,64 @@ func TestDatabaseFailureDoesNotAuthorizeRemoteCollection(t *testing.T) {
 		t.Fatal("Unknown-reference object was deleted")
 	}
 }
+
+func TestTrackedRemoteCleanupRetriesExactGeneration(t *testing.T) {
+	objects, fixture, _ := remoteFixture(t)
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "image")
+	if err := os.WriteFile(path, []byte("shared image payload"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hash, size, err := objects.Publish(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generation, err := objects.keys.ResolveObjectKey(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := physicalKey(t, objects, hash)
+	addReference(t, objects, hash, 1)
+	if err := objects.CollectGeneration(ctx, hash, generation); err != nil {
+		t.Fatal("Shared generation could not be safely skipped", err)
+	}
+	held, err := objects.Open(ctx, hash, size)
+	if err != nil {
+		t.Fatal("Shared generation was removed", err)
+	}
+	defer held.Close()
+	clearReferences(t, objects)
+	if err := objects.CollectGeneration(ctx, hash, generation); !errors.Is(err, ErrReadersActive) {
+		t.Fatal("Active reader incorrectly acknowledged physical removal", err)
+	}
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fixture.Mu.Lock()
+	fixture.Denied = true
+	fixture.Mu.Unlock()
+	if err := objects.CollectGeneration(ctx, hash, generation); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("Failed remote removal was acknowledged", err)
+	}
+	fixture.Mu.Lock()
+	fixture.Denied = false
+	fixture.Mu.Unlock()
+	if _, _, err := objects.Publish(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	addReference(t, objects, hash, 2)
+	newKey := physicalKey(t, objects, hash)
+	if newKey == oldKey {
+		t.Fatal("Publication reused a retired generation")
+	}
+	if err := objects.CollectGeneration(ctx, hash, generation); err != nil {
+		t.Fatal("Retry did not collect the retired generation", err)
+	}
+	fixture.Mu.Lock()
+	_, oldExists := fixture.Objects[oldKey]
+	_, newExists := fixture.Objects[newKey]
+	fixture.Mu.Unlock()
+	if oldExists || !newExists {
+		t.Fatal("Cleanup did not remove only the retired generation")
+	}
+}

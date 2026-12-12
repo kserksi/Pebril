@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -19,6 +20,18 @@ type accountClient struct {
 	User   store.User `json:"user"`
 	CSRF   string     `json:"csrf"`
 	cookie *http.Cookie
+}
+
+type accountTestMail struct {
+	codes map[string]string
+}
+
+func (mailer accountTestMail) Send(_ context.Context, address, _, message string) error {
+	const prefix = "Your Pebril verification code is "
+	if strings.HasPrefix(message, prefix) && len(message) >= len(prefix)+6 {
+		mailer.codes[address] = message[len(prefix) : len(prefix)+6]
+	}
+	return nil
 }
 
 func TestRegistrationAndAdministration(t *testing.T) {
@@ -45,6 +58,8 @@ func TestRegistrationAndAdministration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer upload.Close()
+	mail := accountTestMail{codes: map[string]string{}}
+	service.Mail = mail
 	handler := HandlerWithUploads("test", manager, db, nativeprobe.Result{Ready: true}, service, upload)
 	password, err := auth.Secret()
 	if err != nil {
@@ -98,7 +113,22 @@ func TestRegistrationAndAdministration(t *testing.T) {
 	}
 	const origin = "https://example.test"
 	anonymous := accountClient{}
-	check(request("POST", "/api/v1/register", credentials(username, password), anonymous, origin, ""), 409)
+	const signupStart = "/api/v1/email/register/start"
+	signup := func(name, email string) *httptest.ResponseRecorder {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"username": name, "email": email})
+		r := request("POST", signupStart, string(body), anonymous, origin, "")
+		check(r, 200)
+		var start struct {
+			Challenge string `json:"challenge"`
+		}
+		if err := json.Unmarshal(r.Body.Bytes(), &start); err != nil || len(start.Challenge) != 43 {
+			t.Fatal("Missing signup challenge", err)
+		}
+		body, _ = json.Marshal(map[string]string{"challenge": start.Challenge, "code": mail.codes[email], "password": password})
+		return request("POST", "/api/v1/register", string(body), anonymous, origin, "")
+	}
+	check(request("POST", signupStart, fmt.Sprintf("{\"username\":%q,\"email\":\"first@example.test\"}", username), anonymous, origin, ""), 409)
 	users, err := db.Users()
 	if err != nil || len(users) != 0 {
 		t.Fatal("Registration created an account before initialization", users, err)
@@ -116,12 +146,13 @@ func TestRegistrationAndAdministration(t *testing.T) {
 	check(request("POST", "/api/v1/register", credentials(username, password), anonymous, "https://attacker.test", ""), 403)
 	check(request("POST", "/api/v1/register", credentials(username, password), anonymous, "", ""), 403)
 	check(request("POST", "/api/v1/register", credentials(username, password), anonymous, origin, password), 403)
-	member := clientFrom(request("POST", "/api/v1/register", credentials(username, password), anonymous, origin, ""))
+	check(request("POST", "/api/v1/register", credentials(username, password), anonymous, origin, ""), 400)
+	member := clientFrom(signup(username, "member@example.test"))
 	if member.User.Admin || member.User.Status != "active" || member.User.Quota != store.DefaultQuota || member.User.Used != 0 {
 		t.Fatal("Incorrect ordinary registration defaults", member.User)
 	}
-	check(request("POST", "/api/v1/register", credentials(username, password), anonymous, origin, ""), 409)
-	other := clientFrom(request("POST", "/api/v1/register", credentials(strings.ToLower(username), password), anonymous, origin, ""))
+	check(signup(username, "duplicate@example.test"), 409)
+	other := clientFrom(signup(strings.ToLower(username), "lowercase@example.test"))
 	if other.User.ID == member.User.ID {
 		t.Fatal("Case-sensitive identities collapsed")
 	}

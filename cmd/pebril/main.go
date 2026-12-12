@@ -158,6 +158,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	mailConfig, err := config.LoadSMTP(deploy.Root)
+	if err != nil {
+		return err
+	}
+	authentication.Mail = auth.NewSMTPMailer(mailConfig)
 	upload, err := uploads.NewWithResources(database, manager, deploy, executable, capability, monitor)
 	if err != nil {
 		return err

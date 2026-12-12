@@ -1,9 +1,10 @@
 // Real Chromium acceptance. Playwright is isolated test tooling, not a project dependency.
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import net from 'node:net';
+import {createInterface} from 'node:readline';
 import path from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {fileURLToPath, pathToFileURL} from 'node:url';
@@ -21,7 +22,20 @@ const environment = Object.fromEntries(Object.entries(process.env).filter(([name
 const credentials = () => ({username: randomBytes(8).toString('hex'), password: randomBytes(24).toString('base64url')});
 const administrator = credentials(), member = credentials();
 const pageErrors = [];
-let service, browser;
+let service, browser, smtp, smtpOutput;
+const nextSMTP = async () => {
+  const line = await smtpOutput.next();
+  assert.equal(line.done, false, 'The SMTP fixture exited unexpectedly');
+  return JSON.parse(line.value);
+};
+const verificationCode = async address => {
+  smtp.stdin.write('\n');
+  const message = await nextSMTP();
+  assert.equal(message.address, address);
+  const code = message.content.match(/\b[0-9]{6}\b/);
+  assert(code, 'Verification email must carry a six-digit code');
+  return code[0];
+};
 let serviceLog = '';
 const formEvent = async (page, endpoint, action) => {
   const oldRow = endpoint.startsWith('/api/v1/admin/users/') ? await page.locator('#admin-users > li').last().elementHandle() : null;
@@ -38,6 +52,13 @@ const authenticate = async (page, mode, value, success = true) => {
   if (mode === 'register') await page.locator('#account-mode').click();
   await page.locator('input[name="username"]').fill(value.username);
   await page.locator('input[name="password"]').fill(value.password);
+  if (mode === 'register') {
+    const address = value.username + '@example.test';
+    await page.locator('input[name="email"]').fill(address);
+    const result = await formEvent(page, '/api/v1/email/register/start', () => page.locator('#account-submit').click());
+    assert.equal(typeof result.challenge, 'string');
+    await page.locator('input[name="code"]').fill(await verificationCode(address));
+  }
   const result = await formEvent(page, `/api/v1/${mode}`, () => page.locator('#account-submit').click());
   if (success) await page.locator('#account-form').waitFor({state: 'hidden'});
   else await page.waitForFunction(message => document.querySelector('#account-status').textContent === message, result.error);
@@ -45,11 +66,23 @@ const authenticate = async (page, mode, value, success = true) => {
 };
 const wait = async (page, predicate, argument) => page.waitForFunction(predicate, argument, {timeout: 10000});
 try {
+  smtp = spawn('python3', ['-B', '-u', '-c', `
+import json
+import sys
+from smtp_fixture import MailSink
+with MailSink() as sink:
+    print(json.dumps(sink.server_address[1]))
+    for line in sys.stdin:
+        message = sink.mail.get(timeout=5)
+        print(json.dumps({"address": str(message["To"]), "content": message.get_content()}))
+`], {cwd: path.join(root, 'tests/integration'), stdio: ['pipe', 'pipe', 'inherit']});
+  smtpOutput = createInterface({input: smtp.stdout})[Symbol.asyncIterator]();
+  const smtpPort = await nextSMTP();
   await fs.copyFile(path.join(output, 'pebril'), path.join(temporary, 'pebril'));
   await fs.chmod(path.join(temporary, 'pebril'), 0o755);
   await fs.cp(path.join(output, 'bin'), path.join(temporary, 'bin'), {recursive: true, verbatimSymlinks: true});
   if (process.env.PEBRIL_TEST_RUNTIME) await fs.copyFile(process.env.PEBRIL_TEST_RUNTIME, path.join(temporary, 'bin/libvips.so.42'));
-  await fs.writeFile(path.join(temporary, '.env'), `PEBRIL_LISTEN=127.0.0.1:${port}\n`);
+  await fs.writeFile(path.join(temporary, '.env'), `PEBRIL_LISTEN=127.0.0.1:${port}\nPEBRIL_SMTP_ADDRESS=127.0.0.1:${smtpPort}\nPEBRIL_SMTP_MODE=loopback\nPEBRIL_SMTP_FROM=sender@example.test\n`);
   service = spawn(path.join(temporary, 'pebril'), ['--allow-low-memory'], {cwd: '/', env: environment, stdio: ['ignore', 'pipe', 'pipe']});
   service.stdout.on('data', data => { serviceLog += data; }); service.stderr.on('data', data => { serviceLog += data; });
   let ready = false;
@@ -263,13 +296,82 @@ try {
   assert.equal(await admin.locator('#admin-section').isVisible(), true);
   result = await authenticate(page, 'login', member, false); assert.match(result.error, /Invalid username or password/);
   assert.equal((await authenticate(page, 'login', {...member, password: newPassword})).user.id, memberID);
+  const auxiliary = member.username + '-aux@example.test';
+  await page.locator('#email-settings').click();
+  await page.locator('#email-addresses > li').first().waitFor();
+  await page.locator('#email-operation').selectOption('add-auxiliary');
+  await page.locator('#email-address').fill(auxiliary);
+  await formEvent(page, '/api/v1/email/add-auxiliary/start', () => page.locator('#email-submit').click());
+  await page.locator('#email-code').fill(await verificationCode(member.username + '@example.test'));
+  await page.locator('#email-second-code').fill(await verificationCode(auxiliary));
+  await formEvent(page, '/api/v1/email/add-auxiliary/finish', () => page.locator('#email-submit').click());
+  await page.locator('#email-panel').waitFor({state: 'hidden'});
+  await page.locator('#email-settings').click();
+  await page.locator('#email-addresses').getByText('Auxiliary: ' + auxiliary).waitFor();
+  await page.locator('#email-operation').selectOption('password');
+  await page.locator('#email-use-auxiliary').check();
+  await page.locator('#email-username').fill(member.username);
+  await page.locator('#email-address').fill(auxiliary);
+  await formEvent(page, '/api/v1/email/password/start', () => page.locator('#email-submit').click());
+  const finalPassword = randomBytes(24).toString('base64url');
+  await page.locator('#email-code').fill(await verificationCode(auxiliary));
+  await page.locator('#email-password').fill(finalPassword);
+  await formEvent(page, '/api/v1/email/password/finish', () => page.locator('#email-submit').click());
+  await page.locator('#account-form').waitFor({state: 'visible'});
+  assert.equal((await authenticate(page, 'login', {...member, password: finalPassword})).user.id, memberID);
+  const beforeDeletion = await memberContext.request.get(origin + publicURL);
+  assert.equal(beforeDeletion.status(), 200);
+  const originalResult = await beforeDeletion.body();
+  const deletionPath = '/api/v1/users/' + memberID + '/account';
+  const deleted = admin.waitForResponse(response => response.url() === origin + deletionPath && response.request().method() === 'DELETE');
+  admin.once('dialog', dialog => dialog.accept());
+  await row.getByRole('button', {name: 'Delete account', exact: true}).click();
+  assert.equal((await deleted).status(), 204);
+  const restoreButton = row.getByRole('button', {name: 'Restore account', exact: true});
+  await restoreButton.waitFor();
+  assert.equal((await memberContext.request.get(origin + publicURL)).status(), 404);
+
+  await page.goto(origin + '/account/export');
+  await page.locator('#export-username').fill(member.username);
+  await page.locator('#export-password').fill(finalPassword);
+  await page.getByRole('button', {name: 'Sign in to export'}).click();
+  await wait(page, () => document.querySelector('#export-remaining').textContent === '5');
+  assert.equal((await (await memberContext.request.get(origin + '/api/v1/account')).json()).user, undefined);
+  const downloadReady = page.waitForEvent('download');
+  await page.getByRole('button', {name: 'Build ZIP', exact: true}).click();
+  const download = await downloadReady;
+  assert.equal(download.suggestedFilename(), 'pebril-images.zip');
+  await wait(page, () => document.querySelector('#export-remaining').textContent === '4');
+  const archive = await fs.readFile(await download.path());
+  const extracted = spawnSync('python3', ['-B', '-c', [
+    'import io, sys, zipfile',
+    'with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as archive:',
+    '    assert archive.testzip() is None',
+    '    sys.stdout.buffer.write(archive.read(sys.argv[1]))'
+  ].join('\n'), path.posix.basename(publicURL) + '.svg'], {input: archive});
+  assert.equal(extracted.status, 0, extracted.stderr?.toString());
+  assert.deepEqual(extracted.stdout, originalResult);
+
+  const restored = admin.waitForResponse(response => response.url() === origin + deletionPath + '/restore');
+  await restoreButton.click();
+  assert.equal((await restored).status(), 204);
+  const restoredImage = await memberContext.request.get(origin + publicURL);
+  assert.equal(restoredImage.status(), 200);
+  assert.deepEqual(await restoredImage.body(), originalResult);
+  assert.equal((await memberContext.request.get(origin + '/api/v1/deletion-export')).status(), 401);
+  assert.equal((await authenticate(page, 'login', {...member, password: finalPassword})).user.id, memberID);
   assert.deepEqual(pageErrors, []);
-  console.log(`Real Chromium ${browser.version()} passed: quota units/precision, rejected-upload progress, isolated gallery/upload result tabs, browser-reopened history and file-reselection retry/clear, row details/paging/admin scope, tag filtering and UTC timeline, private access and key revocation, ban/unban/login feedback, idle and request-driven reset sign-out.`);
+  console.log(`Real Chromium ${browser.version()} passed: verified registration, two-code auxiliary binding and signed-in auxiliary password change, quota units/precision, rejected-upload progress, isolated gallery/upload result tabs, browser-reopened history and file-reselection retry/clear, row details/paging/admin scope, tag filtering and UTC timeline, private access and key revocation, ban/unban/login feedback, idle and request-driven reset sign-out, deletion export ZIP, accounting, and public URL restoration.`);
 } catch (error) {
   if (service?.exitCode !== null) console.error('Isolated service diagnostics:', serviceLog);
   throw error;
 } finally {
   await browser?.close();
+  if (smtp && smtp.exitCode === null && smtp.signalCode === null) {
+    const exited = once(smtp, 'exit');
+    smtp.stdin.end();
+    await exited;
+  }
   if (service && service.exitCode === null && service.signalCode === null) {
     const exited = once(service, 'exit'); service.kill('SIGTERM');
     const forced = setTimeout(() => service.kill('SIGKILL'), 15000);

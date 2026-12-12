@@ -23,6 +23,7 @@ const ordinary = {id: 2, username: '<script>fixture</script>', admin: false, sta
 let users = [{...admin, quota: '1000', used: '2'}, {...ordinary, quota: '9007199254740993', used: '9007199254740993'}];
 let user = null;
 let initialized = false;
+let signupUsername;
 let holdUsers = false;
 let resolveUsers;
 let holdLogout = false;
@@ -41,7 +42,7 @@ const context = vm.createContext({
     const data = options.body ? JSON.parse(options.body) : undefined;
     calls.push({path, method: options.method || 'GET', data, csrf: options.headers?.['X-CSRF-Token']});
     if (path.endsWith('/status')) return reply({native: {}});
-    if (path.endsWith('/account')) return reply({initialized, user, csrf: user ? 'session-csrf' : ''});
+    if (path.endsWith('/account')) return reply({initialized, email_available: true, user, csrf: user ? 'session-csrf' : ''});
     if (path.includes('/images?')) return reply({images: [], total: 0});
     if (path.endsWith('/admin/users')) {
       if (holdUsers) return new Promise(resolve => { resolveUsers = resolve; });
@@ -58,7 +59,8 @@ const context = vm.createContext({
       user = null; return reply({});
     }
     if (path.endsWith('/initialize')) { initialized = true; user = {...admin}; return reply({user}); }
-    if (path.endsWith('/register')) { user = {...ordinary, username: data.username}; return reply({user}); }
+    if (path.endsWith('/email/register/start')) { signupUsername = data.username; return reply({challenge: 'signup-challenge'}); }
+    if (path.endsWith('/register')) { user = {...ordinary, username: signupUsername}; return reply({user}); }
     if (path.endsWith('/upload-token')) return reply(options.method === 'POST' ? {token: 'fixture-token'} : {});
     return reply({});
   }
@@ -140,12 +142,17 @@ assert.equal(element('#admin-users').children.length, 0, 'A stale administrator 
 resolveLogout(); await logout; holdLogout = holdUsers = false;
 assert.equal(element('#account-mode').hidden, false);
 await element('#account-mode').listeners.click();
-assert.equal(element('#account-submit').textContent, 'Register');
+assert.equal(element('#account-submit').textContent, 'Send verification code');
 assert.equal(element('#account-form input[name="password"]').autocomplete, 'new-password');
-element('#account-form').values = {username: 'Alice', password: 'registration-password'};
+element('#account-form').values = {username: 'Alice', email: 'primary@example.test', password: 'registration-password'};
+await element('#account-form').listeners.submit(event);
+const signup = calls.find(call => call.path.endsWith('/email/register/start'));
+assert.deepEqual(signup.data, {username: 'Alice', email: 'primary@example.test'});
+assert.equal(element('#account-submit').textContent, 'Register');
+element('#account-form').values.code = '123456';
 await element('#account-form').listeners.submit(event);
 const registration = calls.find(call => call.path.endsWith('/register'));
-assert.deepEqual(registration.data, {username: 'Alice', password: 'registration-password'});
+assert.deepEqual(registration.data, {challenge: 'signup-challenge', code: '123456', password: 'registration-password'});
 assert.equal(element('#admin-section').hidden, true, 'Ordinary users cannot see administration');
 assert.equal(element('#admin-users').children.length, 0);
 assert.equal(element('#account-form').hidden, true, 'Registration signs the user in');

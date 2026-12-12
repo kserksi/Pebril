@@ -58,16 +58,16 @@ func accountRoutes(router *gin.Engine, service *auth.Service, upload *uploads.Se
 		}
 		session, err := sessionFor(service, c)
 		if err != nil {
-			c.JSON(200, gin.H{"initialized": initialized})
+			c.JSON(200, gin.H{"initialized": initialized, "email_available": service.Mail != nil})
 			return
 		}
-		value := gin.H{"initialized": initialized, "user": session.User, "csrf": session.CSRF}
+		value := gin.H{"initialized": initialized, "user": session.User, "csrf": session.CSRF, "email_available": service.Mail != nil}
 		if session.User.Admin && upload != nil && upload.Resources != nil {
 			value["resources"] = upload.Resources.State()
 		}
 		c.JSON(200, value)
 	})
-	for _, path := range []string{"initialize", "login", "register"} {
+	for _, path := range []string{"initialize", "login"} {
 		path := path
 		router.POST("/api/v1/"+path, func(c *gin.Context) {
 			if c.GetHeader("Authorization") != "" || !sameOrigin(c) {
@@ -86,8 +86,6 @@ func accountRoutes(router *gin.Engine, service *auth.Service, upload *uploads.Se
 			var err error
 			if path == "initialize" {
 				_, err = service.Initialize(credentials.Username, credentials.Password)
-			} else if path == "register" {
-				_, err = service.Register(credentials.Username, credentials.Password)
 			}
 			if err == nil {
 				session, err = service.Login(credentials.Username, credentials.Password)
@@ -110,8 +108,7 @@ func accountRoutes(router *gin.Engine, service *auth.Service, upload *uploads.Se
 				c.JSON(status, gin.H{"error": message})
 				return
 			}
-			origin, _ := url.Parse(c.GetHeader("Origin"))
-			http.SetCookie(c.Writer, &http.Cookie{Name: sessionCookie, Value: session.Token, Path: "/", Expires: session.Expires, MaxAge: int(auth.SessionLifetime.Seconds()), HttpOnly: true, Secure: c.Request.TLS != nil || origin.Scheme == "https", SameSite: http.SameSiteStrictMode})
+			setAccountCookie(c, session)
 			value := gin.H{"user": session.User, "csrf": session.CSRF}
 			if session.User.Admin && upload != nil && upload.Resources != nil {
 				value["resource_warnings"] = upload.Resources.State().Warnings
@@ -125,7 +122,7 @@ func accountRoutes(router *gin.Engine, service *auth.Service, upload *uploads.Se
 			c.JSON(500, gin.H{"error": "Cannot revoke session"})
 			return
 		}
-		http.SetCookie(c.Writer, &http.Cookie{Name: sessionCookie, Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		clearAccountCookie(c)
 		c.JSON(200, gin.H{"signed_out": true})
 	}))
 	router.POST("/api/v1/upload-token", requireSession(service, true, func(session auth.Session, c *gin.Context) {
@@ -151,6 +148,7 @@ func accountRoutes(router *gin.Engine, service *auth.Service, upload *uploads.Se
 		}
 		c.JSON(200, gin.H{"revoked": true})
 	}))
+	emailRoutes(router, service)
 	administrationRoutes(router, service)
 	if upload == nil {
 		return
@@ -213,6 +211,15 @@ func accountRoutes(router *gin.Engine, service *auth.Service, upload *uploads.Se
 	router.GET("/image/:id/cover", func(c *gin.Context) { publicImage(upload, true, c) })
 	router.HEAD("/image/:id", func(c *gin.Context) { publicImage(upload, false, c) })
 	router.HEAD("/image/:id/cover", func(c *gin.Context) { publicImage(upload, true, c) })
+}
+
+func setAccountCookie(c *gin.Context, session auth.Session) {
+	origin, _ := url.Parse(c.GetHeader("Origin"))
+	http.SetCookie(c.Writer, &http.Cookie{Name: sessionCookie, Value: session.Token, Path: "/", Expires: session.Expires, MaxAge: int(auth.SessionLifetime.Seconds()), HttpOnly: true, Secure: c.Request.TLS != nil || origin.Scheme == "https", SameSite: http.SameSiteStrictMode})
+}
+
+func clearAccountCookie(c *gin.Context) {
+	http.SetCookie(c.Writer, &http.Cookie{Name: sessionCookie, Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 }
 
 // accountBody enforces exact JSON field names and rejects ambiguous duplicate/null input.

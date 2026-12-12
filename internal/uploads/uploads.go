@@ -159,6 +159,7 @@ func NewWithResources(db *store.Store, m *config.Manager, d config.Deployment, e
 		s.Close()
 		return nil, err
 	}
+	s.startAccountCleanup()
 	return s, nil
 }
 func (s *Service) Close() {
@@ -199,8 +200,10 @@ func (s *Service) Receive(user int64, openSource func(int64) (io.ReadCloser, err
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
 	job := &uploadJob{ctx: ctx, cancel: cancel, closeSource: cancelSource, done: make(chan struct{})}
+	policy := s.Manager.Snapshot()
 	s.lifecycle.Lock()
 	s.uploads[id] = job
+	err = s.DB.AcceptUpload(id, user, policy)
 	s.lifecycle.Unlock()
 	started := false
 	defer func() {
@@ -211,8 +214,7 @@ func (s *Service) Receive(user int64, openSource func(int64) (io.ReadCloser, err
 			s.finishUpload(id, job)
 		}
 	}()
-	policy := s.Manager.Snapshot()
-	if err = s.DB.AcceptUpload(id, user, policy); err != nil {
+	if err != nil {
 		return store.Image{}, nil, err
 	}
 	fail := func(e error) (store.Image, <-chan struct{}, error) {
@@ -222,6 +224,9 @@ func (s *Service) Receive(user int64, openSource func(int64) (io.ReadCloser, err
 	}
 	if err = s.StorageReady(job.ctx); err != nil {
 		return fail(objectstore.ErrUnavailable)
+	}
+	if err = job.ctx.Err(); err != nil {
+		return fail(err)
 	}
 	maximum := max(policy.Policy.StaticMaxBytes, policy.Policy.AnimatedMaxBytes)
 	source, err := openSource(maximum)

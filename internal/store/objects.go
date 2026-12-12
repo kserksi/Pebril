@@ -163,3 +163,9 @@ func (s *Store) CanInitializeObjectNamespace() (bool, error) {
 	err := s.DB.QueryRow("SELECT COUNT(*) FROM images").Scan(&count)
 	return count == 0, err
 }
+
+func (s *Store) HasObjectReferences(hash string) (bool, error) {
+	var count int
+	err := s.DB.QueryRow("SELECT (SELECT COUNT(*) FROM images WHERE hash=?)+(SELECT COUNT(*) FROM image_files WHERE hash=?)", hash, hash).Scan(&count)
+	return count > 0, err
+}

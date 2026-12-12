@@ -163,10 +163,10 @@ func (s *Store) mysqlSchema(existingOnly, recovery bool) error {
 	}
 	if tables != 0 {
 		var version int
-		if err := s.DB.QueryRow("SELECT COALESCE(MAX(version),0) FROM schema_migrations").Scan(&version); err != nil || version < 4 || version > 6 {
+		if err := s.DB.QueryRow("SELECT COALESCE(MAX(version),0) FROM schema_migrations").Scan(&version); err != nil || version < 4 || version > 7 {
 			return errors.New("Unsupported, unrelated or incomplete MySQL schema; restore a matching backup or recreate the owned empty target")
 		}
-		if version == 6 && tables != 11 || version == 5 && tables != 8 || version == 4 && tables != 7 {
+		if version == 7 && tables != 18 || version == 6 && (tables < 11 || tables > 18) || version == 5 && tables != 8 || version == 4 && tables != 7 {
 			return errors.New("MySQL schema table inventory does not match the supported version")
 		}
 		for _, query := range []string{
@@ -233,6 +233,21 @@ func (s *Store) mysqlSchema(existingOnly, recovery bool) error {
 				rows.Close()
 			}
 		}
+		if version == 6 && !recovery {
+			for _, statement := range schema7Statements(true) {
+				if _, err := s.DB.Exec(statement); err != nil {
+					return errors.New("Account lifecycle schema upgrade interrupted; retry on the same owned database")
+				}
+			}
+			if err := s.verifyMySQLSchema7(); err != nil {
+				return err
+			}
+			if _, err := s.DB.Exec("INSERT INTO schema_migrations VALUES(7,?)", time.Now().UTC().UnixMilli()); err != nil {
+				return errors.New("Account lifecycle schema version update failed")
+			}
+		} else if version == 7 {
+			return s.verifyMySQLSchema7()
+		}
 		return nil
 	}
 	if existingOnly {
@@ -251,7 +266,7 @@ func (s *Store) mysqlSchema(existingOnly, recovery bool) error {
 		`CREATE TABLE deployment(id BIGINT PRIMARY KEY CHECK(id=1),namespace VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,owner VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',storage_backend VARCHAR(8) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '') ENGINE=InnoDB`,
 		mysqlObjectKeysDDL,
 	}
-	for _, statement := range statements {
+	for _, statement := range append(statements, schema7Statements(true)...) {
 		if _, err := s.DB.Exec(statement); err != nil {
 			return errors.New("MySQL schema initialization interrupted; restore or recreate the owned target before retrying")
 		}
@@ -268,7 +283,7 @@ func (s *Store) mysqlSchema(existingOnly, recovery bool) error {
 	if _, err = tx.Exec("INSERT INTO deployment(id,namespace) VALUES(1,?)", namespace); err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT INTO schema_migrations VALUES(6,?)", time.Now().UTC().UnixMilli()); err != nil {
+	if _, err = tx.Exec("INSERT INTO schema_migrations VALUES(7,?)", time.Now().UTC().UnixMilli()); err != nil {
 		return err
 	}
 	return tx.Commit()

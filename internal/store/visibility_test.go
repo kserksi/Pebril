@@ -62,7 +62,7 @@ func TestSchemaSixUpgradePreservesRowsAndDefaultsPublic(t *testing.T) {
 	// Recreate the populated schema-5 state that a 0.0.10 database would have.
 	if _, err = db.DB.Exec(`
 DROP TABLE image_tags; DROP TABLE tags; DROP TABLE image_keys; DROP INDEX images_user_time;
-ALTER TABLE images DROP COLUMN visibility; DELETE FROM schema_migrations WHERE version=6`); err != nil {
+ALTER TABLE images DROP COLUMN visibility; DROP TABLE export_attempts; DROP TABLE export_sessions; DROP TABLE expired_objects; DROP TABLE account_deletions; DROP TABLE email_challenges; DROP TABLE email_rate_limits; DROP TABLE account_emails; DELETE FROM schema_migrations WHERE version>=6`); err != nil {
 		t.Fatal(err)
 	}
 	var version int
@@ -78,8 +78,8 @@ ALTER TABLE images DROP COLUMN visibility; DELETE FROM schema_migrations WHERE v
 		t.Fatal(err)
 	}
 	defer upgraded.Close()
-	if err = upgraded.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 6 {
-		t.Fatal("Schema was not upgraded to version 6", version, err)
+	if err = upgraded.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 7 {
+		t.Fatal("Schema was not upgraded to version 7", version, err)
 	}
 	var count, used int64
 	var bytes int64

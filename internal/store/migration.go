@@ -30,7 +30,7 @@ func OpenMigrationSource(dir string) (*Store, int, error) {
 	}
 	s.DB.SetMaxOpenConns(1)
 	var version int
-	if err = s.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version < 3 || version > 6 {
+	if err = s.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version < 3 || version > 7 {
 		return fail()
 	}
 	if version >= 4 {

@@ -21,6 +21,7 @@ import (
 var ErrUnavailable = errors.New("Selected image storage is unavailable")
 var ErrIntegrity = errors.New("Stored image failed integrity verification")
 var ErrNamespace = errors.New("Object namespace is not exclusively owned by this database")
+var ErrReadersActive = errors.New("Stored image still has an active reader")
 
 type File interface {
 	io.ReadSeekCloser
@@ -241,7 +242,7 @@ func (o *Objects) Remove(ctx context.Context, hash string) error {
 		} else if err != nil {
 			return ErrUnavailable
 		}
-		return o.retire(ctx, hash, generation)
+		return o.retire(ctx, hash, generation, true)
 	}
 	err := os.Remove(filepath.Join(o.directory, hash))
 	if errors.Is(err, os.ErrNotExist) {
@@ -249,12 +250,27 @@ func (o *Objects) Remove(ctx context.Context, hash string) error {
 	}
 	return err
 }
+
+// CollectGeneration retries removal of a durable cleanup entry's exact generation.
+// Callers protect local reference checks with their publication lock.
+func (o *Objects) CollectGeneration(ctx context.Context, hash string, generation int64) error {
+	if !ValidHash(hash) || generation < 0 {
+		return ErrIntegrity
+	}
+	if o.remote == nil {
+		return o.Remove(ctx, hash)
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.retire(ctx, hash, generation, false)
+}
+
 func (o *Objects) Reconcile(ctx context.Context, referenced func(string) bool) error {
 	if o.remote != nil {
 		return o.remote.reconcile(ctx, func(hash string, generation int64) error {
 			o.mu.Lock()
 			defer o.mu.Unlock()
-			return o.retire(ctx, hash, generation)
+			return o.retire(ctx, hash, generation, true)
 		})
 	}
 	entries, err := os.ReadDir(o.directory)
@@ -313,7 +329,7 @@ func splitObjectKey(key string) (string, int64, bool) {
 	generation, err := strconv.ParseInt(key[65:], 10, 64)
 	return key[:64], generation, err == nil && generation > 0 && strconv.FormatInt(generation, 10) == key[65:]
 }
-func (o *Objects) retire(ctx context.Context, hash string, generation int64) error {
+func (o *Objects) retire(ctx context.Context, hash string, generation int64, deferForReaders bool) error {
 	retired, err := o.keys.RetireObjectKey(hash, generation)
 	if err != nil {
 		return ErrUnavailable
@@ -323,6 +339,9 @@ func (o *Objects) retire(ctx context.Context, hash string, generation int64) err
 	}
 	key := objectKey(hash, generation)
 	if o.readers[key] > 0 {
+		if !deferForReaders {
+			return ErrReadersActive
+		}
 		o.pending[key] = retiredObject{hash, generation}
 		return nil
 	}

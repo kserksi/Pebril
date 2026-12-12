@@ -36,10 +36,10 @@ func (s *Store) ListImages(user int64, all bool, limit, offset int) ([]Image, in
 		return nil, 0, ErrPermission
 	}
 	var total int
-	if err = tx.QueryRow("SELECT count(*) FROM images WHERE user_id=? OR ?", user, admin).Scan(&total); err != nil {
+	if err = tx.QueryRow("SELECT count(*) FROM images WHERE (user_id=? OR ?) AND user_id IN (SELECT id FROM users WHERE status IN ('active','banned'))", user, admin).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := tx.Query("SELECT id FROM images WHERE user_id=? OR ? ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?", user, admin, limit, offset)
+	rows, err := tx.Query("SELECT id FROM images WHERE (user_id=? OR ?) AND user_id IN (SELECT id FROM users WHERE status IN ('active','banned')) ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?", user, admin, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -78,7 +78,11 @@ func galleryImage(tx *sql.Tx, id string, user int64, admin bool) (Image, error) 
 	if err != nil {
 		return Image{}, err
 	}
-	if image.UserID != user && !allowedAdmin {
+	var ownerStatus string
+	if err = tx.QueryRow("SELECT status FROM users WHERE id=?", image.UserID).Scan(&ownerStatus); err != nil {
+		return Image{}, err
+	}
+	if ownerStatus != "active" && ownerStatus != "banned" || image.UserID != user && !allowedAdmin {
 		return Image{}, sql.ErrNoRows
 	}
 	return image, nil

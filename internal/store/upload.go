@@ -84,8 +84,7 @@ func (s *Store) AcceptUpload(id string, user int64, policy config.Snapshot) erro
 	return tx.Commit()
 }
 func (s *Store) Received(id string) error {
-	_, err := s.DB.Exec("UPDATE images SET state='received' WHERE id=? AND state='receiving'", id)
-	return err
+	return changedOne(s.DB.Exec("UPDATE images SET state='received' WHERE id=? AND state='receiving'", id))
 }
 func (s *Store) FailUpload(id, message string) error {
 	_, err := s.DB.Exec("UPDATE images SET state='failed',error=? WHERE id=? AND state IN ('receiving','received')", message, id)

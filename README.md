@@ -30,7 +30,7 @@ Conversion, public result links, private sharing, and individual gallery managem
 
 ## What is available today?
 
-The development branch is **0.0.11-dev.1**. The built-in gallery provides image visibility controls, owner-managed private keys, personal tag libraries, and upload-time discovery. Cloudflare R2 is the supported object store through its S3-compatible API, with SQLite and MySQL both verified against R2. Restricting provider support to R2 keeps maintenance and compatibility testing within project capacity. Linux x64 development downloads and checksums are available on the [Releases page](https://github.com/kserksi/Pebril/releases).
+The development branch is **0.0.12-dev**. The built-in gallery provides image visibility controls, owner-managed private keys, personal tag libraries, and upload-time discovery. Cloudflare R2 is the supported object store through its S3-compatible API, with SQLite and MySQL both verified against R2. Restricting provider support to R2 keeps maintenance and compatibility testing within project capacity. Linux x64 development downloads and checksums are available on the [Releases page](https://github.com/kserksi/Pebril/releases).
 
 | Capability | Current status |
 |---|---|
@@ -46,7 +46,8 @@ The development branch is **0.0.11-dev.1**. The built-in gallery provides image 
 | Ordinary accounts | Registration, account status, and administrator controls for ordinary-user status, quota, and password reset |
 | Basic gallery | Owner/administrator views, image details and deletion, plus per-user tags and upload-day filtering |
 | Original downloads | Authenticated owner/administrator downloads when enabled and an original is retained |
-| Email, self-service password recovery, and account deletion/export | Planned; unavailable |
+| Email and passwords | One verified primary address, optional verified auxiliary addresses, signed-in password changes, and self-service password recovery |
+| Account deletion and export | Administrators can restore a deleted account within 72 hours. During that window, the user can sign in only to export images as ZIP files. |
 | Batch gallery management | Planned; unavailable |
 | Resource controls | Memory-based concurrency, restricted startup, and administrator warnings |
 | Private sharing | Per-image visibility and expiring, revocable owner-issued keys |
@@ -87,7 +88,7 @@ If the detected program memory ceiling is below 40% of system memory, startup re
 
 The package requires Linux x64, glibc >=2.34, compatible system C/C++ runtimes, Bash, coreutils, and flock. Downloaded runtimes also require SSSE3, SSE4.1, SSE4.2, and POPCNT. Downloads need HTTPS access, trusted CA certificates, and a library directory owned by the service user and not writable by others. Deployment requires no compilers; valid runtimes can be reused offline.
 
-The default address is `127.0.0.1:8080`. `/` and `/login` show the basic account, upload, and gallery page; `/healthz` and `/api/v1/status` provide service status. On first deployment, initialize the administrator. Ordinary users can then register and sign in to upload and manage their images. Administrators can manage ordinary users and inspect their images. No default account or password is supplied.
+The default address is `127.0.0.1:8080`. `/` and `/login` show the basic account, upload, and gallery page; `/healthz` and `/api/v1/status` provide service status. On first deployment, initialize the administrator. Registration and email verification require SMTP. Configure the `PEBRIL_SMTP_*` settings shown in `.env.example` and restart Pebril. Ordinary users can then register and sign in to upload and manage their images. Administrators can manage ordinary users and inspect their images. No default account or password is supplied.
 
 PNG, JPEG, GIF, WebP, and SVG uploads are supported when enabled. AVIF requires deployment capability and its format switch; APNG is rejected. Raster uploads convert asynchronously to WebP at original dimensions and quality 80 by default. Originals are retained, animation receives a separate cover, and SVG is sanitized without rasterization. Configured resizing preserves aspect ratio without enlargement. Transparent JPEG output uses white.
 
