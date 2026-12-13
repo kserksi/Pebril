@@ -30,7 +30,7 @@ Conversion, public result links, private sharing, and individual gallery managem
 
 ## What is available today?
 
-The development branch is **0.0.12-dev**. The built-in gallery provides image visibility controls, owner-managed private keys, personal tag libraries, and upload-time discovery. Cloudflare R2 is the supported object store through its S3-compatible API, with SQLite and MySQL both verified against R2. Restricting provider support to R2 keeps maintenance and compatibility testing within project capacity. Linux x64 development downloads and checksums are available on the [Releases page](https://github.com/kserksi/Pebril/releases).
+This development build is **0.0.12-dev.1**. The built-in gallery provides image visibility controls, owner-managed private keys, personal tag libraries, and upload-time discovery. Cloudflare R2 is the supported object store through its S3-compatible API, with SQLite and MySQL both verified against R2. Restricting provider support to R2 keeps maintenance and compatibility testing within project capacity. Linux x64 development downloads and checksums are available on the [Releases page](https://github.com/kserksi/Pebril/releases).
 
 | Capability | Current status |
 |---|---|
@@ -41,7 +41,7 @@ The development branch is **0.0.12-dev**. The built-in gallery provides image vi
 | Static conversion | PNG, JPEG, WebP, and deployment-enabled AVIF output |
 | Animation and SVG | Animated WebP/GIF, WebP covers, and sanitized SVG delivery |
 | Processing feedback and sharing | Per-image/batch feedback, task-slot waiting, retries, public results, and ordered URL/Markdown copying |
-| Browser recovery | Account-bound local records, original-file reselection for upload retries, and manual history clearing |
+| Browser recovery | Account-bound upload history, original-file reselection and manual clearing. Cancelled uploads stay stopped after account restoration. |
 | Runtime setup | Independent Bash launcher, consented downloads, offline reuse, and component recovery |
 | Ordinary accounts | Registration, account status, and administrator controls for ordinary-user status, quota, and password reset |
 | Basic gallery | Owner/administrator views, image details and deletion, plus per-user tags and upload-day filtering |
@@ -63,32 +63,43 @@ Development versions use `x.y.z-dev`. Follow-up prereleases of the same version 
 
 ## Run
 
-Download the Linux x64 archive and `SHA256SUMS` from Releases. Verify and extract into an empty directory:
+### 1. Prepare the runtime
+
+Run as an ordinary user. The launcher refuses root and asks before downloading the pinned runtime. Start in an empty directory with one Linux x64 archive and its matching `SHA256SUMS`. Stop if any step fails.
 
 ```bash
 sha256sum -c SHA256SUMS
 tar -xzf pebril-*-linux-amd64-*.tar.gz
-cd pebril-*-linux-amd64-*
+cd pebril-*-linux-amd64-*/
 ./pebril.sh version
 ./pebril.sh --check
-./pebril.sh
 ```
 
-Run as an ordinary user. Root service startup is refused. The launcher accepts only the security-reviewed native library bytes and asks before downloading the pinned upstream runtime. Older fallback packages and unreviewed system or local libraries are rejected. Failure stops startup.
-
-Noninteractive setup requires an explicit download grant for that invocation:
-
-```bash
-./pebril.sh --allow-downloads --check
-```
-
-This checks dependencies without starting the service. Consent is not saved. Direct `./pebril check` checks configuration and existing libraries offline; it does not download them.
+Expect `OK`, the downloaded version and `Runtime checks passed.`. The launcher rejects unreviewed libraries. For an unattended download, replace the last command with `./pebril.sh --allow-downloads --check`. Consent applies only to that invocation.
 
 If the detected program memory ceiling is below 40% of system memory, startup requires consent and limits concurrency to one with AVIF conversion disabled. For noninteractive startup, use `./pebril.sh --allow-low-memory`; download consent is separate. The grant applies only to that invocation. Checks report this condition without starting the service.
 
 The package requires Linux x64, glibc >=2.34, compatible system C/C++ runtimes, Bash, coreutils, and flock. Downloaded runtimes also require SSSE3, SSE4.1, SSE4.2, and POPCNT. Downloads need HTTPS access, trusted CA certificates, and a library directory owned by the service user and not writable by others. Deployment requires no compilers; valid runtimes can be reused offline.
 
-The default address is `127.0.0.1:8080`. `/` and `/login` show the basic account, upload, and gallery page; `/healthz` and `/api/v1/status` provide service status. On first deployment, initialize the administrator. Registration and email verification require SMTP. Configure the `PEBRIL_SMTP_*` settings shown in `.env.example` and restart Pebril. Ordinary users can then register and sign in to upload and manage their images. Administrators can manage ordinary users and inspect their images. No default account or password is supplied.
+### 2. Configure the service
+
+Paths resolve relative to the executable. Copy `.env.example` to `.env` for deployment settings, which require restart. Missing runtime configuration generates `config.json`; valid processing-policy changes apply automatically, and invalid changes retain the last valid configuration. Optional R2 connection/backend changes in that file require restart; mixed storage/policy changes are rejected atomically. Data uses `data/`, and native libraries use `bin/`.
+
+Database settings belong in `.env`: select MySQL with `PEBRIL_DATABASE_BACKEND=mysql` and supply a private `PEBRIL_MYSQL_DSN`. Optional R2 settings belong in `config.json`. Merge `config.s3.example.json` into existing processing settings, replace the account ID in the endpoint with your Cloudflare account ID, and supply the bucket, exclusive prefix and R2 credentials. The example uses the R2 signing region `auto` and path-style addressing. Standard AWS S3 endpoint domains are rejected. Keep credential-bearing files private to the service user. Images continue through Pebril URLs, with any CDN in front.
+
+Registration and email verification require the `PEBRIL_SMTP_*` settings in `.env.example`. Use a hostname or IP address with a port from 1 to 65535. Enclose IPv6 addresses in brackets. Restart after changing settings and keep `.env` private to the service user.
+
+Run `./pebril check` to validate configuration and existing libraries. It can contact configured MySQL and R2 services. Check the exit status and JSON report. The `smtp` field reports `disabled`, `configured` or `invalid`. Invalid mail settings stop startup before database initialization or migration. The launcher's `--check` only prepares the runtime. Neither check sends mail or confirms delivery.
+
+### 3. Start the service
+
+Run `./pebril.sh` and open `http://127.0.0.1:8080/` with the default settings. Expect the account page at `/` or `/login`. Use `/healthz` and `/api/v1/status` for service status.
+
+### 4. Initialize the administrator
+
+On first deployment, create the administrator on the account page. No default credentials are supplied. After signing in, the administrator can manage ordinary users and inspect their images. With SMTP configured, ordinary users can register and sign in to upload and manage images.
+
+To change your password, open email settings. Codes go to your verified primary address by default. To use a verified auxiliary address, enter it with your exact username. Wait at least 60 seconds before resending. If a resend is rate-limited, you can still enter your current code. If delivery is uncertain, an earlier code may have stopped working.
 
 PNG, JPEG, GIF, WebP, and SVG uploads are supported when enabled. AVIF requires deployment capability and its format switch; APNG is rejected. Raster uploads convert asynchronously to WebP at original dimensions and quality 80 by default. Originals are retained, animation receives a separate cover, and SVG is sanitized without rasterization. Configured resizing preserves aspect ratio without enlargement. Transparent JPEG output uses white.
 
@@ -96,11 +107,9 @@ Upload-only tokens use `POST /api/v1/uploads` with a multipart `file` field and 
 
 Deploy external access behind HTTPS. Web sessions use protected cookies; web writes require same-origin requests and CSRF protection. Never put credentials in URLs.
 
-Paths resolve relative to the executable. Copy `.env.example` to `.env` for deployment settings, which require restart. Missing runtime configuration generates `config.json`; valid processing-policy changes apply automatically, and invalid changes retain the last valid configuration. Optional R2 connection/backend changes in that file require restart; mixed storage/policy changes are rejected atomically. Data uses `data/`, and native libraries use `bin/`.
+### Upgrades and migration
 
 For upgrades, stop the service, back up configuration and data, and deploy into a new directory while preserving configured data paths. Do not replace live configuration with examples.
-
-Database settings belong in `.env`: select MySQL with `PEBRIL_DATABASE_BACKEND=mysql` and supply a private `PEBRIL_MYSQL_DSN`. Optional R2 settings belong in `config.json`. Merge `config.s3.example.json` into existing processing settings, replace the account ID in the endpoint with your Cloudflare account ID, and supply the bucket, exclusive prefix and R2 credentials. The example uses the R2 signing region `auto` and path-style addressing. Standard AWS S3 endpoint domains are rejected. Keep credential-bearing files private to the service user. Images continue through Pebril URLs, with any CDN in front.
 
 Changing configuration does not migrate data. For stopped, backed-up SQLite/local deployments, use `./pebril.sh migrate --source-root PATH --target-root PATH` with separate prepared source and target directories. Verify the target before switching traffic and retain the original matching binary/configuration/data backup for rollback. An unexpected MySQL connection loss requires stopping every old instance before offline `recover-database`.
 
@@ -112,7 +121,7 @@ Shared pages may be counted repeatedly, causing earlier degradation. Filesystems
 
 ## Build and checks
 
-With Go, GCC, Rust/Cargo, pkg-config, compatible libvips development files, Python, and ELF inspection tools available, run `./scripts/build.sh`. Output is placed in `dist/`; Go and Rust lockfiles pin dependencies. GitHub Actions builds and tests pushes to `dev` and `main` and pull requests targeting them. Checked packages are retained as Actions artifacts for seven days. Verified development packages are published as prereleases from `dev` pushes and manual dispatches; pull requests and `main` never publish.
+With Go 1.26.10, GCC, Rust/Cargo 1.95.0, pkg-config, compatible libvips development files, Python, and ELF inspection tools available, run `./scripts/build.sh`. Output is placed in `dist/`; Go and Rust lockfiles pin dependencies. GitHub Actions builds and tests pushes to `dev` and `main` and pull requests targeting them. Checked packages are retained as Actions artifacts for seven days. Successful `dev` pushes and manual dispatches can publish development prereleases. Pull requests and pushes to `main` do not publish. An existing version tag skips publication.
 
 For each release, synchronize this README's version, release/download links, available capabilities, and remaining scope before building and pushing. Verify the packaged README matches the approved source, then check the live README and release links after publication. Do not claim an unpublished version is available. Published tags and assets remain unchanged when correcting documentation.
 

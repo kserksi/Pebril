@@ -31,7 +31,7 @@ const nextSMTP = async () => {
 const verificationCode = async address => {
   smtp.stdin.write('\n');
   const message = await nextSMTP();
-  assert.equal(message.address, address);
+  assert(message.address === address, 'Unexpected verification recipient');
   const code = message.content.match(/\b[0-9]{6}\b/);
   assert(code, 'Verification email must carry a six-digit code');
   return code[0];
@@ -58,6 +58,7 @@ const authenticate = async (page, mode, value, success = true) => {
     const result = await formEvent(page, '/api/v1/email/register/start', () => page.locator('#account-submit').click());
     assert.equal(typeof result.challenge, 'string');
     await page.locator('input[name="code"]').fill(await verificationCode(address));
+    assert(await page.locator('#register-resend').isDisabled());
   }
   const result = await formEvent(page, `/api/v1/${mode}`, () => page.locator('#account-submit').click());
   if (success) await page.locator('#account-form').waitFor({state: 'hidden'});
@@ -65,6 +66,105 @@ const authenticate = async (page, mode, value, success = true) => {
   return result;
 };
 const wait = async (page, predicate, argument) => page.waitForFunction(predicate, argument, {timeout: 10000});
+async function primaryPasswordAndRecovery() {
+  const person = credentials();
+  const primary = person.username + '@example.test';
+  const context = await browser.newContext();
+  const other = await browser.newContext();
+  const page = await context.newPage();
+  page.on('pageerror', error => pageErrors.push(error.message));
+  const account = (await authenticate(page, 'register', person)).user;
+  assert.equal((await other.request.post(origin + '/api/v1/login', {headers: {Origin: origin}, data: person})).status(), 200);
+  const {token} = await formEvent(page, '/api/v1/upload-token', () => page.locator('#issue-token').click());
+  assert(token);
+  await page.locator('#email-settings').click();
+  await page.locator('#email-addresses > li').first().waitFor();
+  assert.equal(await page.locator('#email-operation').inputValue(), 'password');
+  assert.equal(await page.locator('#email-use-auxiliary').isChecked(), false);
+  const submit = () => page.locator('#email-submit').click();
+  const start = await formEvent(page, '/api/v1/email/password/start', submit);
+  assert(start.challenge && start.second_code === false);
+  const code = await verificationCode(primary);
+  const replacement = credentials().password;
+  assert(await page.locator('#email-resend').isDisabled());
+  await page.locator('#email-code').fill((code[0] === '0' ? '1' : '0') + code.slice(1));
+  await page.locator('#email-password').fill(replacement);
+  assert((await formEvent(page, '/api/v1/email/password/finish', submit)).error);
+  await page.locator('#email-code').fill(code);
+  assert.equal((await formEvent(page, '/api/v1/email/password/finish', submit)).password_changed, true);
+  await page.locator('#account-form').waitFor({state: 'visible'});
+  for (const client of [context, other]) {
+    assert(!(await (await client.request.get(origin + '/api/v1/account')).json()).user);
+  }
+  const denied = await other.request.post(origin + '/api/v1/uploads', {
+    headers: {Authorization: 'Bearer ' + token},
+    multipart: {file: {name: 'revoked.gif', mimeType: 'image/gif', buffer: Buffer.from('GIF89a')}}
+  });
+  assert.equal(denied.status(), 401);
+  assert((await authenticate(page, 'login', person, false)).error);
+  assert.equal((await authenticate(page, 'login', {...person, password: replacement})).user.id, account.id);
+  await page.locator('#logout').click();
+  await page.locator('#account-form').waitFor({state: 'visible'});
+
+  // Advance only the client clock. The service must throttle the early resend
+  // and the user must still be able to submit the original recovery code.
+  await page.clock.install();
+  await page.locator('#forgot-password').click();
+  await page.locator('#email-username').fill(person.username);
+  await page.locator('#email-address').fill(primary);
+  await formEvent(page, '/api/v1/email/recover/start', submit);
+  await page.locator('#email-code').fill(await verificationCode(primary));
+  const recovered = credentials().password;
+  await page.locator('#email-password').fill(recovered);
+  await page.clock.fastForward(61000);
+  const throttled = page.waitForResponse(r => r.url() === origin + '/api/v1/email/recover/start');
+  await page.locator('#email-resend').click();
+  assert.equal((await throttled).status(), 429);
+  assert.equal((await formEvent(page, '/api/v1/email/recover/finish', submit)).verified, true);
+  assert.equal((await authenticate(page, 'login', {...person, password: recovered})).user.id, account.id);
+  await context.close();
+  await other.close();
+}
+
+async function queueForDeletion(page, storageKey) {
+  // Hold the only conversion slot in this disposable deployment. Admission,
+  // history, deletion, cancellation and restore still go through the service.
+  const worker = path.join(temporary, 'bin/pebril-image-worker');
+  await fs.rename(worker, worker + '.real');
+  await fs.writeFile(worker, '#!/bin/sh\nexec sleep 90\n', {mode: 0o700});
+  const png = spawnSync('python3', ['-B', '-c', 'import sys; from test_uploads import png; sys.stdout.buffer.write(png())'],
+    {cwd: path.join(root, 'tests/integration')});
+  assert.equal(png.status, 0);
+  await page.locator('#files').setInputFiles(['first.png', 'second.png'].map(name => ({
+    name, mimeType: 'image/png', buffer: png.stdout
+  })));
+  await page.locator('#upload').click();
+  await wait(page, key => {
+    const records = JSON.parse(localStorage.getItem(key) || '[]');
+    const results = document.querySelector('#upload-results').textContent;
+    return records.length === 2 && records.every(record => record.id) &&
+      results.includes('processing') && results.includes('queued');
+  }, storageKey);
+  const ids = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).map(record => record.id), storageKey);
+  await page.goto('about:blank');
+  return ids;
+}
+
+async function verifyCancelledHistory(page, ids, password, memberID) {
+  const paths = ids.map(id => origin + '/api/v1/uploads/' + id);
+  const requests = [];
+  page.on('request', request => { if (paths.includes(request.url())) requests.push(request.url()); });
+  await page.clock.install();
+  assert.equal((await authenticate(page, 'login', {...member, password})).user.id, memberID);
+  const rows = page.locator('#upload-history > li');
+  await rows.filter({hasText: /cancelled/i}).nth(1).waitFor();
+  await page.clock.runFor(6500);
+  assert.deepEqual(requests.sort(), paths.sort());
+  assert.equal(await rows.locator('progress:visible, button:visible, a:visible').count(), 0);
+  await page.locator('#clear-upload-history').click();
+  assert.equal(await rows.count(), 0);
+}
+
 try {
   smtp = spawn('python3', ['-B', '-u', '-c', `
 import json
@@ -83,6 +183,7 @@ with MailSink() as sink:
   await fs.cp(path.join(output, 'bin'), path.join(temporary, 'bin'), {recursive: true, verbatimSymlinks: true});
   if (process.env.PEBRIL_TEST_RUNTIME) await fs.copyFile(process.env.PEBRIL_TEST_RUNTIME, path.join(temporary, 'bin/libvips.so.42'));
   await fs.writeFile(path.join(temporary, '.env'), `PEBRIL_LISTEN=127.0.0.1:${port}\nPEBRIL_SMTP_ADDRESS=127.0.0.1:${smtpPort}\nPEBRIL_SMTP_MODE=loopback\nPEBRIL_SMTP_FROM=sender@example.test\n`);
+  await fs.writeFile(path.join(temporary, 'config.json'), JSON.stringify({conversion_concurrency: 1}));
   service = spawn(path.join(temporary, 'pebril'), ['--allow-low-memory'], {cwd: '/', env: environment, stdio: ['ignore', 'pipe', 'pipe']});
   service.stdout.on('data', data => { serviceLog += data; }); service.stderr.on('data', data => { serviceLog += data; });
   let ready = false;
@@ -100,6 +201,11 @@ with MailSink() as sink:
   // Freeze only the secondary page's timers, to deterministically test request-driven 401 handling.
   await secondary.clock.install(); await secondary.clock.pauseAt(new Date());
   await authenticate(admin, 'initialize', administrator);
+  await admin.locator('#email-settings').click();
+  await admin.getByText(/Bind a primary email/).waitFor();
+  assert.equal(await admin.locator('#email-operation').inputValue(), 'bind-primary');
+  await admin.locator('#email-close').click();
+  await primaryPasswordAndRecovery();
   await authenticate(page, 'register', member);
   await authenticate(secondary, 'login', member);
   await admin.locator('#refresh-users').click();
@@ -301,7 +407,17 @@ with MailSink() as sink:
   await page.locator('#email-addresses > li').first().waitFor();
   await page.locator('#email-operation').selectOption('add-auxiliary');
   await page.locator('#email-address').fill(auxiliary);
-  await formEvent(page, '/api/v1/email/add-auxiliary/start', () => page.locator('#email-submit').click());
+  const dual = await formEvent(page, '/api/v1/email/add-auxiliary/start', () => page.locator('#email-submit').click());
+  assert(dual.challenge && dual.second_code);
+  await page.locator('#email-code').fill(await verificationCode(member.username + '@example.test'));
+  await page.locator('#email-second-code').fill(await verificationCode(auxiliary));
+  const resend = page.locator('#email-resend');
+  assert(await resend.isDisabled());
+  // Exercise one real resend after the server's minimum interval.
+  await page.waitForFunction(() => !document.querySelector('#email-resend').disabled, null, {timeout: 75000});
+  const replaced = await formEvent(page, '/api/v1/email/add-auxiliary/start', () => resend.click());
+  assert(replaced.challenge && replaced.challenge !== dual.challenge && replaced.second_code);
+  await wait(page, () => ['code', 'second-code'].every(name => !document.querySelector('#email-' + name).value));
   await page.locator('#email-code').fill(await verificationCode(member.username + '@example.test'));
   await page.locator('#email-second-code').fill(await verificationCode(auxiliary));
   await formEvent(page, '/api/v1/email/add-auxiliary/finish', () => page.locator('#email-submit').click());
@@ -316,12 +432,13 @@ with MailSink() as sink:
   const finalPassword = randomBytes(24).toString('base64url');
   await page.locator('#email-code').fill(await verificationCode(auxiliary));
   await page.locator('#email-password').fill(finalPassword);
-  await formEvent(page, '/api/v1/email/password/finish', () => page.locator('#email-submit').click());
+  assert.equal((await formEvent(page, '/api/v1/email/password/finish', () => page.locator('#email-submit').click())).password_changed, true);
   await page.locator('#account-form').waitFor({state: 'visible'});
   assert.equal((await authenticate(page, 'login', {...member, password: finalPassword})).user.id, memberID);
   const beforeDeletion = await memberContext.request.get(origin + publicURL);
   assert.equal(beforeDeletion.status(), 200);
   const originalResult = await beforeDeletion.body();
+  const pendingIds = await queueForDeletion(page, storageKey);
   const deletionPath = '/api/v1/users/' + memberID + '/account';
   const deleted = admin.waitForResponse(response => response.url() === origin + deletionPath && response.request().method() === 'DELETE');
   admin.once('dialog', dialog => dialog.accept());
@@ -359,9 +476,9 @@ with MailSink() as sink:
   assert.equal(restoredImage.status(), 200);
   assert.deepEqual(await restoredImage.body(), originalResult);
   assert.equal((await memberContext.request.get(origin + '/api/v1/deletion-export')).status(), 401);
-  assert.equal((await authenticate(page, 'login', {...member, password: finalPassword})).user.id, memberID);
+  await verifyCancelledHistory(page, pendingIds, finalPassword, memberID);
   assert.deepEqual(pageErrors, []);
-  console.log(`Real Chromium ${browser.version()} passed: verified registration, two-code auxiliary binding and signed-in auxiliary password change, quota units/precision, rejected-upload progress, isolated gallery/upload result tabs, browser-reopened history and file-reselection retry/clear, row details/paging/admin scope, tag filtering and UTC timeline, private access and key revocation, ban/unban/login feedback, idle and request-driven reset sign-out, deletion export ZIP, accounting, and public URL restoration.`);
+  console.log(`Real Chromium ${browser.version()} passed: verified registration, primary and auxiliary password changes, revoked sessions and token, recovery after throttling, dual-code resend and binding, restored cancellation, quota units/precision, rejected-upload progress, isolated gallery/upload result tabs, browser-reopened history and file-reselection retry/clear, row details/paging/admin scope, tag filtering and UTC timeline, private access and key revocation, ban/unban/login feedback, idle and request-driven reset sign-out, deletion export ZIP, accounting, and public URL restoration.`);
 } catch (error) {
   if (service?.exitCode !== null) console.error('Isolated service diagnostics:', serviceLog);
   throw error;
