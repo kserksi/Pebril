@@ -254,3 +254,53 @@ await context.refreshAccount();
 assert.equal(element('#account-form').hidden, true, 'A network failure does not prove revocation');
 context.fetch = normalFetch;
 console.log('Issue regressions passed: exact quota units, fractional-byte rejection, idle/401 revocation, stale-401 isolation and ban/unban refresh.');
+
+// Signed-in password changes select one mailbox. Previously the default sent {}.
+const mail = id => element('#email-' + id);
+const submitEmail = () => mail('form').listeners.submit(event);
+mail('operation').options = ['bind-primary', 'change-primary', 'add-auxiliary', 'password'].map(value => ({value}));
+let addresses = [{primary: true, address: 'primary@example.test'}];
+const mailCalls = [];
+let onEmailRequest = () => reply({challenge: 'test-challenge', second_code: false});
+context.fetch = async (path, options) => {
+  if (path.endsWith('/account/emails')) return reply({emails: addresses});
+  if (!path.startsWith('/api/v1/email/')) return normalFetch(path, options);
+  const request = {path, data: JSON.parse(options.body), csrf: options.headers['X-CSRF-Token']};
+  mailCalls.push(request);
+  return onEmailRequest(request);
+};
+const openSettings = async () => {
+  await mail('settings').listeners.click();
+  assert.equal(mail('submit').disabled, false);
+};
+const useAuxiliary = checked => {
+  mail('use-auxiliary').checked = checked;
+  mail('use-auxiliary').listeners.change();
+};
+const auxiliary = {username: 'ExactCase', email: 'auxiliary@example.test'};
+user = {...ordinary, username: auxiliary.username};
+await context.loadAccount();
+for (const mode of ['default', 'switch back', 'auxiliary']) {
+  await openSettings();
+  assert.equal(mail('operation').value, 'password');
+  if (mode !== 'default') {
+    useAuxiliary(true);
+    mail('username').value = auxiliary.username;
+    mail('address').value = auxiliary.email;
+    if (mode === 'switch back') useAuxiliary(false);
+  }
+  await submitEmail();
+  assert.deepEqual(mailCalls.at(-1), {
+    path: '/api/v1/email/password/start', csrf: 'session-csrf',
+    data: mode === 'auxiliary' ? auxiliary : {email: ''},
+  }, mode);
+  assert.equal(mail('code').disabled, false);
+  mail('close').listeners.click();
+}
+addresses = [];
+await openSettings();
+assert.equal(mail('operation').value, 'bind-primary');
+assert.equal(mail('operation').options.find(option => option.value === 'password').disabled, true);
+assert.match(mail('status').textContent, /Bind a primary email/);
+mail('close').listeners.click();
+addresses = [{primary: true, address: 'primary@example.test'}];

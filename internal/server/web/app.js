@@ -105,6 +105,12 @@ function closeEmailPanel() {
 function emailPurpose() {
   return emailOpen === 'recover' ? 'recover' : emailInput('operation').value;
 }
+function emailStartPayload(purpose) {
+  if (purpose === 'password' && !emailInput('use-auxiliary').checked) return {email: ''};
+  const email = emailInput('address').value;
+  if (purpose === 'recover' || purpose === 'password') return {username: emailInput('username').value, email};
+  return {email};
+}
 function renderEmailForm() {
   const purpose = emailPurpose();
   const pending = Boolean(emailChallenge);
@@ -174,11 +180,7 @@ emailForm.addEventListener('submit', async event => {
   submit.disabled = true;
   try {
     if (!emailChallenge) {
-      const input = {};
-      for (const [key, name] of [['username', 'username'], ['email', 'address']]) {
-        const field = emailInput(name);
-        if (!field.disabled) input[key] = field.value;
-      }
+      const input = emailStartPayload(purpose);
       const value = await api('email/' + purpose + '/start', 'POST', input);
       if (revision !== emailRevision) return;
       emailChallenge = value;

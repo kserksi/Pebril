@@ -20,6 +20,20 @@ ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = Path(os.environ.get('PEBRIL_TEST_OUTPUT', str(ROOT / 'dist')))
 
 
+def check_password_requests(admin, member, username, token, mail):
+    start = '/api/v1/email/password/start'
+    primary = {'email': ''}
+    Client(member.origin).request(start, 'POST', primary, expected=401)
+    admin.request(start, 'POST', primary, expected=409)
+    member.request(start, 'POST', primary, origin=False, expected=403)
+    member.request(start, 'POST', primary, csrf=False, expected=403)
+    member.request(start, 'POST', primary, token=token, expected=403)
+    member.request(start, 'POST', {}, expected=400)
+    for name in (username, username.upper()):
+        member.request(start, 'POST', {'username': name, 'email': 'unverified@example.test'}, expected=400)
+    assert mail.mail.empty(), 'Rejected password requests must not send mail'
+
+
 def main():
     (ROOT / '.build').mkdir(exist_ok=True)
     with MailSink() as mail, tempfile.TemporaryDirectory(prefix='accounts-', dir=ROOT / '.build') as temporary:
@@ -68,7 +82,7 @@ def main():
                 start(log)
                 admin, member, second = Client(origin), Client(origin), Client(origin)
                 admin_credentials = {'username': secrets.token_hex(8), 'password': secrets.token_urlsafe(24)}
-                member_credentials = {'username': secrets.token_hex(8), 'password': secrets.token_urlsafe(24)}
+                member_credentials = {'username': 'user-' + secrets.token_hex(8), 'password': secrets.token_urlsafe(24)}
                 mail.start_registration(member, member_credentials, expected=409)
                 admin_user = admin.request('/api/v1/initialize', 'POST', admin_credentials)[0]['user']
                 user = mail.register(member, member_credentials)[0]['user']
@@ -77,6 +91,7 @@ def main():
                 member.request('/api/v1/admin/users', expected=403)
                 token = member.request('/api/v1/upload-token', 'POST', expected=201)[0]['token']
                 member.request('/api/v1/admin/users', token=token, expected=403)
+                check_password_requests(admin, member, member_credentials['username'], token, mail)
                 target = f"/api/v1/admin/users/{user['id']}"
                 own_target = f"/api/v1/admin/users/{admin_user['id']}"
                 admin.request(own_target, 'PATCH', {'quota': '0'}, expected=403)
