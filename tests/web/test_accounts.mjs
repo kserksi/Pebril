@@ -7,7 +7,7 @@ class Element {
   addEventListener(name, callback) { this.listeners[name] = callback; }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
-  reset() { this.value = ''; for (const child of this.children) child.reset?.(); }
+  reset() { this.value = ''; this.checked = false; for (const child of this.children) child.reset?.(); }
 }
 const elements = new Map();
 const intervals = [];
@@ -35,7 +35,18 @@ class FormData {
   constructor(form) { this.entries = Object.entries(form?.values || {}); }
   [Symbol.iterator]() { return this.entries[Symbol.iterator](); }
 }
+let now = 0;
+const timeouts = new Map();
+function advance(ms) {
+  now += ms;
+  for (const [callback, deadline] of [...timeouts]) {
+    if (deadline <= now && timeouts.delete(callback)) callback();
+  }
+}
 const context = vm.createContext({
+  Date: class extends Date { static now() { return now; } },
+  setTimeout(callback, delay) { timeouts.set(callback, now + delay); return callback; },
+  clearTimeout(callback) { timeouts.delete(callback); },
   document, FormData, setInterval(callback, delay) { intervals.push({callback, delay}); }, alert() {}, URL, location: {href: 'https://example.invalid/'},
   localStorage: {getItem() { return null; }},
   fetch: async (path, options = {}) => {
@@ -258,6 +269,7 @@ console.log('Issue regressions passed: exact quota units, fractional-byte reject
 // Signed-in password changes select one mailbox. Previously the default sent {}.
 const mail = id => element('#email-' + id);
 const submitEmail = () => mail('form').listeners.submit(event);
+mail('form').children = ['operation', 'use-auxiliary', 'username', 'address', 'code', 'second-code', 'password', 'current-password'].map(mail);
 mail('operation').options = ['bind-primary', 'change-primary', 'add-auxiliary', 'password'].map(value => ({value}));
 let addresses = [{primary: true, address: 'primary@example.test'}];
 const mailCalls = [];
@@ -304,3 +316,212 @@ assert.equal(mail('operation').options.find(option => option.value === 'password
 assert.match(mail('status').textContent, /Bind a primary email/);
 mail('close').listeners.click();
 addresses = [{primary: true, address: 'primary@example.test'}];
+
+// A rejected resend keeps the original code usable. Client time only gates the
+// button. The server can still reject a request after that countdown.
+const click = button => button.listeners.click({currentTarget: button});
+const failure = status => ({...reply({error: 'Request rejected'}, false), status});
+const resend = () => click(mail('resend'));
+const delayed = () => {
+  const response = Promise.withResolvers();
+  onEmailRequest = () => response.promise;
+  return response.resolve;
+};
+user = null;
+await context.loadAccount();
+const recovery = {username: 'ExactCase', email: 'primary@example.test'};
+function startRecovery() {
+  click(element('#forgot-password'));
+  mail('username').value = recovery.username;
+  mail('address').value = recovery.email;
+  return submitEmail();
+}
+onEmailRequest = () => reply({challenge: 'original', second_code: false});
+await startRecovery();
+assert.match(mail('status').textContent, /if .*match/i);
+const beforeResend = mailCalls.length;
+assert.equal(mail('resend').disabled, true);
+assert.match(mail('resend').textContent, /60/);
+mail('code').value = '123456';
+mail('password').value = 'replacement';
+advance(59999);
+await resend();
+assert.equal(mailCalls.length, beforeResend);
+assert.equal(mail('code').disabled, false);
+advance(1);
+assert.equal(mail('resend').disabled, false);
+onEmailRequest = () => failure(429);
+await resend();
+assert.equal(mailCalls.at(-1).path, '/api/v1/email/recover/start');
+assert.deepEqual(mailCalls.at(-1).data, recovery);
+assert.equal(mail('code').value, '123456');
+assert.equal(mail('submit').disabled, false);
+onEmailRequest = () => reply({verified: true});
+await submitEmail();
+assert.deepEqual(mailCalls.at(-1).data, {challenge: 'original', code: '123456', password: 'replacement'});
+assert.equal(mail('panel').hidden, true);
+assert.equal(mail('password').value, '');
+
+// Switching panels and editing the destination invalidate in-flight requests.
+const lateStart = delayed();
+const prior = startRecovery();
+mail('close').listeners.click();
+onEmailRequest = () => reply({challenge: 'new', second_code: false});
+await startRecovery();
+mail('code').value = '123456';
+lateStart(reply({challenge: 'stale', second_code: true}));
+await prior;
+assert.equal(mail('second-code').disabled, true);
+assert.equal(mail('code').value, '123456');
+advance(60000);
+const lateResend = delayed();
+const discarded = resend();
+await click(mail('edit'));
+assert.equal(mail('address').disabled, false);
+assert.equal(mail('code').value, '');
+mail('address').value = 'changed@example.test';
+lateResend(reply({challenge: 'discarded', second_code: true}));
+await discarded;
+assert.equal(mail('address').value, 'changed@example.test');
+assert.equal(mail('code').disabled, true);
+mail('close').listeners.click();
+
+// An accepted resend uses the captured payload once, including for two codes.
+user = {...ordinary};
+await context.loadAccount();
+await openSettings();
+mail('operation').value = 'add-auxiliary';
+mail('operation').listeners.change();
+mail('address').value = auxiliary.email;
+onEmailRequest = () => reply({challenge: 'dual', second_code: true});
+await submitEmail();
+mail('code').value = '123456';
+mail('second-code').value = '654321';
+mail('address').value = 'hidden@example.test';
+advance(60000);
+const accepted = delayed();
+const replacing = resend();
+const duringResend = mailCalls.length;
+await resend();
+await submitEmail();
+assert.equal(mailCalls.length, duringResend);
+assert.equal(mail('submit').disabled, true);
+assert.deepEqual(mailCalls.at(-1).data, {email: auxiliary.email});
+assert.equal(mailCalls.at(-1).path, '/api/v1/email/add-auxiliary/start');
+accepted(reply({challenge: 'replacement', second_code: true}));
+await replacing;
+for (const name of ['code', 'second-code']) {
+  assert.equal(mail(name).value, '');
+  assert.equal(mail(name).disabled, false);
+}
+mail('code').value = '111111';
+mail('second-code').value = '222222';
+const verified = delayed();
+const finishing = submitEmail();
+advance(60000);
+await resend();
+await submitEmail();
+assert.deepEqual(mailCalls.at(-1).data, {challenge: 'replacement', code: '111111', second_code: '222222'});
+assert.equal(mailCalls.length, duringResend + 1);
+verified(reply({verified: true}));
+await finishing;
+
+// Transport uncertainty is distinct from rejection. No automatic retries or
+// promises about the old code, even if this was the first request.
+for (const initial of [true, false]) {
+  await openSettings();
+  useAuxiliary(true);
+  mail('username').value = auxiliary.username;
+  mail('address').value = auxiliary.email;
+  if (!initial) {
+    onEmailRequest = () => reply({challenge: 'previous', second_code: false});
+    await submitEmail();
+    advance(60000);
+  }
+  onEmailRequest = () => initial ? Promise.reject(new Error('Offline')) : failure(503);
+  await (initial ? submitEmail() : resend());
+  assert.match(mail('status').textContent, /uncertain/i);
+  assert.equal(mail('resend').hidden, false);
+  assert.equal(mail('resend').disabled, true);
+  assert.equal(mail('code').disabled, initial);
+  const afterFailure = mailCalls.length;
+  advance(60000);
+  assert.equal(mailCalls.length, afterFailure);
+  onEmailRequest = () => reply({challenge: 'retried', second_code: false});
+  await resend();
+  assert.deepEqual(mailCalls.at(-1).data, auxiliary);
+  assert.equal(mail('code').disabled, false);
+  mail('close').listeners.click();
+}
+
+await openSettings();
+const loggedOut = delayed();
+const pendingPassword = submitEmail();
+await submitEmail();
+assert.deepEqual(mailCalls.at(-1).data, {email: ''});
+await click(element('#logout'));
+user = {...admin};
+await context.loadAccount();
+await openSettings();
+loggedOut(reply({challenge: 'previous-session', second_code: true}));
+await pendingPassword;
+assert.equal(mail('code').disabled, true);
+assert.equal(mail('submit').disabled, false);
+mail('close').listeners.click();
+
+// Signing back in as the same account in another tab also replaces the session.
+const oldSession = delayed();
+await openSettings();
+const pendingSession = submitEmail();
+const emailFetch = context.fetch;
+context.fetch = (path, options) => path.endsWith('/account')
+  ? reply({initialized, user, email_available: true, csrf: 'fresh-session'})
+  : emailFetch(path, options);
+await context.loadAccount(false);
+assert.equal(mail('panel').hidden, true);
+await openSettings();
+oldSession(reply({challenge: 'stale-session', second_code: true}));
+await pendingSession;
+assert.equal(mail('code').disabled, true);
+mail('close').listeners.click();
+context.fetch = emailFetch;
+
+// Registration must preserve its own challenge, even when the address fields
+// change behind the read-only controls or an old response arrives after edit.
+user = null;
+await context.loadAccount();
+const registerForm = element('#account-form');
+const submitAccount = () => registerForm.listeners.submit(event);
+const registerResend = element('#register-resend');
+const registerCode = element('#account-form input[name="code"]');
+await click(element('#account-mode'));
+registerForm.values = {...recovery, password: 'registration-password'};
+const obsolete = delayed();
+const staleRegistration = submitAccount();
+await click(element('#register-edit'));
+onEmailRequest = () => reply({challenge: 'registration', second_code: false});
+await submitAccount();
+registerCode.value = '333333';
+obsolete(reply({challenge: 'old-registration', second_code: false}));
+await staleRegistration;
+assert.equal(registerCode.value, '333333');
+const registrationSends = mailCalls.length;
+await click(registerResend);
+assert.equal(mailCalls.length, registrationSends);
+advance(60000);
+registerForm.values.email = 'stale@example.test';
+onEmailRequest = () => failure(429);
+await click(registerResend);
+assert.deepEqual(mailCalls.at(-1).data, recovery);
+assert.equal(registerCode.value, '333333');
+assert.equal(registerCode.disabled, false);
+advance(60000);
+onEmailRequest = () => reply({challenge: 'registration-2', second_code: false});
+await click(registerResend);
+assert.equal(registerCode.value, '');
+registerForm.values.code = '444444';
+await submitAccount();
+assert.deepEqual(calls.findLast(call => call.path.endsWith('/register')).data,
+  {challenge: 'registration-2', code: '444444', password: 'registration-password'});
+assert.equal(timeouts.size, 0, 'Leaving verification cancels the countdown');
+console.log('Mailbox selection, resend timing, challenge retention, replacement, uncertain delivery, editing and stale responses passed.');
