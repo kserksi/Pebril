@@ -93,6 +93,10 @@ func run() error {
 	if command == "reset-admin" {
 		return resetAdministrator(deploy)
 	}
+	mailConfig, mailErr := config.LoadSMTP(deploy.Root)
+	if mailErr != nil && command != "check" {
+		return mailErr
+	}
 	deploy.Restricted, err = resources.CheckStartup(allow, command == "check")
 	if err != nil {
 		return err
@@ -118,11 +122,23 @@ func run() error {
 	if command == "check" {
 		databaseErr := store.CheckDeployment(deploy)
 		storageErr := objectstore.CheckConnection(ctx, manager.Storage())
+		mailStatus := "disabled"
+		if mailErr != nil {
+			mailStatus = "invalid"
+		} else if mailConfig.Address != "" {
+			mailStatus = "configured"
+		}
 		report := struct {
 			nativeprobe.Result
 			Database map[string]any `json:"database"`
 			Storage  map[string]any `json:"storage"`
-		}{capability, map[string]any{"backend": deploy.DatabaseBackend, "connection_ready": databaseErr == nil}, map[string]any{"backend": manager.Storage().Backend, "connection_ready": storageErr == nil}}
+			SMTP     string         `json:"smtp"`
+		}{
+			Result:   capability,
+			Database: map[string]any{"backend": deploy.DatabaseBackend, "connection_ready": databaseErr == nil},
+			Storage:  map[string]any{"backend": manager.Storage().Backend, "connection_ready": storageErr == nil},
+			SMTP:     mailStatus,
+		}
 		if e := json.NewEncoder(os.Stdout).Encode(report); e != nil {
 			return e
 		}
@@ -132,7 +148,10 @@ func run() error {
 		if databaseErr != nil {
 			return databaseErr
 		}
-		return storageErr
+		if storageErr != nil {
+			return storageErr
+		}
+		return mailErr
 	}
 	if err != nil {
 		return err
@@ -155,10 +174,6 @@ func run() error {
 	defer database.Close()
 	go database.Monitor(ctx)
 	authentication, err := auth.New(database)
-	if err != nil {
-		return err
-	}
-	mailConfig, err := config.LoadSMTP(deploy.Root)
 	if err != nil {
 		return err
 	}

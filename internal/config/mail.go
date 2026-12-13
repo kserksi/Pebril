@@ -6,6 +6,7 @@ import (
 	"net/mail"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -48,8 +49,8 @@ func LoadSMTP(root string) (SMTP, error) {
 		return result, nil
 	}
 	host, port, err := net.SplitHostPort(result.Address)
-	number, numberErr := strconv.Atoi(port)
-	if err != nil || numberErr != nil || host == "" || number < 1 || number > 65535 {
+	number, numberErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || numberErr != nil || number == 0 || net.JoinHostPort(host, port) != result.Address || !validSMTPHost(host) {
 		return SMTP{}, errors.New("PEBRIL_SMTP_ADDRESS must specify a server and port")
 	}
 	sender, err := mail.ParseAddress(result.Sender)
@@ -70,4 +71,23 @@ func LoadSMTP(root string) (SMTP, error) {
 		return SMTP{}, errors.New("PEBRIL_SMTP_MODE must be tls, starttls, or loopback")
 	}
 	return result, nil
+}
+
+var smtpHostLabel = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+// Validate literal addresses and host labels without resolving the mail server.
+func validSMTPHost(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	host = strings.TrimSuffix(host, ".")
+	if len(host) > 253 || strings.Trim(host, "0123456789.") == "" {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if !smtpHostLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
 }
