@@ -619,10 +619,10 @@ function uploadFile(file, row) {
   });
 }
 function updateTotal() {
-  const completed = results.filter(row => row.image?.state === 'completed' && row.image.url).length;
+  const completed = results.filter(row => imageState(row.image).ready).length;
   const failed = results.filter(row => row.failed).length;
   document.querySelector('#total-progress').textContent = `Completed: ${completed}/${results.length}. Failed: ${failed}.`;
-  const remaining = historyRows.filter(row => !row.forgotten && !(row.image?.state === 'completed' && row.image.url)).length;
+  const remaining = historyRows.filter(row => !row.forgotten && !imageState(row.image).ready).length;
   document.querySelector('#history-status').textContent = historyStorageError || (remaining ? `${remaining} restored records. File contents are not stored. Check the gallery for server results before uploading again.` : '');
 }
 function historyKey() { return `${Date.now()}-${Math.random().toString(36).slice(2)}`; }
@@ -644,7 +644,7 @@ function savePending() {
     for (const row of [...historyRows, ...results]) {
       const index = records.findIndex(record => record.key === row.key);
       if (row.persisted && index < 0) row.forgotten = true;
-      if (row.forgotten || (row.image?.state === 'completed' && row.image.url)) {
+      if (row.forgotten || imageState(row.image).ready) {
         if (index >= 0) records.splice(index, 1);
         continue;
       }
@@ -697,12 +697,13 @@ function restorePending() {
 function offerReceptionRetry(row) {
   if (!row.retry) return;
   row.retry.hidden = false;
+  const image = row.image;
   const label = document.createElement('label'); label.textContent = 'Select the original file again ';
   const input = document.createElement('input'); input.type = 'file'; label.append(input);
   const button = document.createElement('button'); button.type = 'button'; button.textContent = 'Retry upload from zero';
   const message = document.createElement('p');
   button.addEventListener('click', async () => {
-    if (row.deleted || !account) return;
+    if (row.deleted || row.retry.hidden || row.image !== image || !account) return;
     if (uploading) { message.textContent = 'Wait for the current upload batch to finish.'; return; }
     const file = input.files[0];
     if (!file || file.name !== row.name || (row.size !== undefined && file.size !== row.size) || (row.lastModified !== undefined && file.lastModified !== row.lastModified)) {
@@ -769,62 +770,106 @@ document.querySelector('#upload').addEventListener('click', async () => {
   await sendRows(rows);
 });
 async function copyLinks(markdown) {
-  const text=[...historyRows, ...results].filter(row=>row.image?.url).map(row=>{const url=new URL(row.image.url,location.href).href;return markdown ? `![](${url})` : url;}).join('\n');
+  const text = [...historyRows, ...results].map(row => imageState(row.image).link).filter(Boolean).map(link => {
+    const url = new URL(link, location.href).href;
+    return markdown ? `![](${url})` : url;
+  }).join('\n');
   try {await navigator.clipboard.writeText(text);} catch {document.querySelector('#total-progress').textContent='Clipboard unavailable. Copy the displayed links manually.';}
 }
 document.querySelector('#copy-urls').addEventListener('click',()=>copyLinks(false));
 document.querySelector('#copy-markdown').addEventListener('click',()=>copyLinks(true));
 loadAccount().catch(error => {accountStatus.textContent=error.message;});
 
+function imageState(image) {
+  const completed = image?.state === 'completed';
+  const failed = image?.state === 'failed';
+  const cancelled = image?.state === 'cancelled';
+  const ready = completed && !image.temporary && Boolean(image.url);
+  const temporary = !completed && !cancelled && image?.temporary;
+  return {
+    ready, failed, cancelled,
+    incomplete: completed && !ready,
+    pending: !completed && !failed && !cancelled,
+    link: ready || temporary ? image.url : ''
+  };
+}
 function imageFinished(image) {
-  return image.state === 'failed' || (image.state === 'completed' && Boolean(image.url));
+  return !imageState(image).pending;
+}
+function currentReceipt(row, image, revision) {
+  return !row.deleted && revision === sessionRevision && row.image === image;
 }
 function renderImage(row) {
   if (row.deleted) return;
-  const image=row.image;
-  row.failed=['failed','retry_wait'].includes(image.state);
-  row.progress.hidden = image.state === 'failed';
+  const image = row.image;
+  const state = imageState(image);
+  const stopped = state.failed || state.cancelled || state.incomplete;
+  row.failed = stopped || image.state === 'retry_wait';
+  row.progress.hidden = stopped;
   if (row.retry) row.retry.hidden = true;
-  if(image.state==='completed' && image.url) {
+  if (state.ready) {
     row.progress.value=100;
     const link=document.createElement('a');link.href=image.url;link.textContent=new URL(image.url,location.href).href;link.target='_blank';link.rel='noopener';
     row.status.replaceChildren('100% ready: ',link);
   } else {
     row.progress.removeAttribute('value');
-    row.status.textContent=image.error ? `${image.error}${image.state==='retry_wait' ? ' Automatic retry pending.' : ''}` : `Processing: ${image.state}.`;
-    if(image.temporary && image.url) {
+    if (state.cancelled) row.status.textContent = image.error || 'This upload was cancelled.';
+    else if (state.incomplete) row.status.textContent = 'Incomplete response. The final link is missing. Check the gallery.';
+    else if (state.failed) row.status.textContent = image.error || 'Upload failed.';
+    else if (image.state === 'retry_wait') {
+      const next = new Date(image.next_retry_at);
+      const when = image.next_retry_at && Number.isFinite(next.getTime()) ? ' at ' + next.toISOString() : '';
+      row.status.textContent = `${image.error || 'Conversion failed.'} Automatic retry pending${when}.`;
+    } else row.status.textContent = image.error || `Processing: ${image.state}.`;
+    if (state.link) {
       const link=document.createElement('a');link.href=image.url;link.textContent='Temporary original link';link.target='_blank';link.rel='noopener';row.status.append(' ',link);
     }
-    if (image.state === 'failed' && !image.retryable) offerReceptionRetry(row);
-    if(image.state==='failed' && image.retryable) {
+    if (state.failed && !image.retryable) offerReceptionRetry(row);
+    if (state.failed && image.retryable) {
       const button=document.createElement('button');button.type='button';button.textContent='Retry conversion';
-      button.addEventListener('click',async()=>{
-        if (row.deleted || !account) return;
+      button.addEventListener('click', async () => {
+        if (button.disabled || row.deleted || row.image !== image || !account) return;
         const revision = sessionRevision;
-        button.disabled=true;
-        try {const updated=await api(`uploads/${image.id}/retry`,'POST');if(row.deleted || revision!==sessionRevision)return;row.image=updated;row.failed=false;renderImage(row);watchImage(row,account.id);}
-        catch(error){if(!row.deleted && revision===sessionRevision)row.status.append(` Retry rejected: ${error.message}`);}finally{button.disabled=false;}
+        button.disabled = true;
+        try {
+          const updated = await api(`uploads/${image.id}/retry`, 'POST');
+          if (!currentReceipt(row, image, revision)) return;
+          if (updated.id !== image.id) throw new Error('Unexpected upload record.');
+          row.image = updated;
+          renderImage(row);
+          if (!imageFinished(updated)) watchImage(row, account.id);
+        } catch (error) {
+          if (currentReceipt(row, image, revision)) row.status.append(` Retry rejected: ${error.message}`);
+        } finally { button.disabled = false; }
       });
       row.status.append(' ',button);
     }
   }
   savePending();updateTotal();
 }
-async function watchImage(row,owner) {
+async function watchImage(row, owner) {
   const revision = sessionRevision;
-  while(!row.deleted && revision===sessionRevision && account?.id===owner && !imageFinished(row.image)) {
-    await new Promise(resolve=>setTimeout(resolve,1000));
-    if(row.deleted || revision!==sessionRevision || account?.id!==owner)return;
-    try {const image=await api(`uploads/${row.image.id}`);if(row.deleted || revision!==sessionRevision || account?.id!==owner)return;row.image=image;renderImage(row);}
-    catch(error){
-      if (row.deleted || revision !== sessionRevision || account?.id !== owner) return;
+  let image = row.image;
+  const current = () => currentReceipt(row, image, revision) && account?.id === owner;
+  while (current() && !imageFinished(image)) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    if (!current()) return;
+    try {
+      const updated = await api(`uploads/${image.id}`);
+      if (!current()) return;
+      if (updated.id !== image.id) throw new Error('Unexpected upload record.');
+      image = updated;
+      row.image = image;
+      renderImage(row);
+    } catch (error) {
+      if (!current()) return;
       row.status.textContent = `Cannot refresh processing result: ${error.message}`;
       if ([403, 404].includes(error.status)) {
         row.failed = true; row.progress.hidden = true; offerReceptionRetry(row); savePending(); updateTotal(); return;
       }
     }
   }
-  if(!row.deleted && revision===sessionRevision && account?.id===owner)loadAccount().catch(()=>{});
+  if (current()) loadAccount().catch(() => {});
 }
 
 function resetGalleryPages() {

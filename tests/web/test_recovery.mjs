@@ -81,6 +81,15 @@ async function browser({saved = new Map(), user = owner(1), storageError = false
       const timer = timers.shift(); assert(timer, 'Expected a scheduled wait');
       assert.equal(timer.delay, 1000); timer.callback(); await settle();
     },
+    async advance(seconds) {
+      for (let i = 0; i < seconds; i++) {
+        for (const timer of timers.splice(0)) {
+          assert.equal(timer.delay, 1000);
+          timer.callback();
+        }
+        await settle();
+      }
+    },
     async account(user) { state.user = user; await context.loadAccount(); await settle(); },
     records(id = state.user?.id) { return JSON.parse(saved.get(storageKey(id)) || '[]'); }
   };
@@ -193,6 +202,118 @@ for (const rejected of [
   assert.equal(failed.records()[0].name, 'failed.png');
 }
 
+// A restored terminal receipt is checked once. Cancellation and incomplete results stay until manually cleared.
+const savedUpload = () => new Map([[storageKey(1), JSON.stringify([record('history.png', 'history', 'known')])]]);
+const requests = app => app.state.fetches.filter(call => call.path.includes('/uploads/'));
+for (const receipt of [
+  {state: 'cancelled', error: 'Account deletion cancelled this task'},
+  {state: 'completed'},
+  {state: 'failed', error: 'Validation failed'},
+  {state: 'completed', url: '/image/known'}
+]) {
+  const history = await browser({saved: savedUpload()});
+  history.state.poll = async () => response({id: 'known', ...receipt});
+  await history.tick();
+  await history.advance(6);
+  assert.equal(requests(history).length, 1, `Restored ${receipt.state} should stop after its first receipt`);
+  assert.equal(history.timers.length, 0);
+  const [, status, progress, retry] = history.select('#upload-history').children[0].children;
+  if (receipt.url) {
+    assert.equal(progress.value, 100);
+    assert.deepEqual(history.records(), []);
+    continue;
+  }
+  assert.equal(progress.hidden, true);
+  assert.equal(retry.hidden, receipt.state !== 'failed');
+  assert.match(status.textContent, receipt.state === 'completed' ? /incomplete|missing/i : /cancelled|failed/i);
+  assert(!status.children.some(child => child.href || child.listeners?.click));
+  assert.equal(history.records()[0].id, 'known');
+  await history.select('#clear-upload-history').listeners.click();
+  assert.deepEqual(history.records(), []);
+  assert.equal(history.select('#upload-history').children.length, 0);
+}
+
+// Direct upload responses use the same stop and completion rules as restored history.
+const terminal = await browser();
+await terminal.upload([file('cancelled.png'), file('incomplete.png'), file('ok.svg')], [
+  {status: 202, body: {id: 'cancelled', state: 'cancelled', retryable: true}},
+  {body: {id: 'incomplete', state: 'completed'}},
+  completed('ok')
+]);
+const [cancelled, incomplete] = terminal.select('#upload-results').children;
+assert.match(cancelled.children[1].textContent, /cancelled/i);
+assert.match(incomplete.children[1].textContent, /missing|incomplete/i);
+for (const row of [cancelled, incomplete]) {
+  assert.equal(row.children[2].hidden, true);
+  assert.equal(row.children[3].hidden, true);
+  assert(!row.children[1].children.some(child => child.href || child.listeners?.click));
+}
+assert.equal(terminal.timers.length, 0);
+assert.match(terminal.select('#total-progress').textContent, /Completed: 1\/3/);
+assert.deepEqual(terminal.records().map(entry => entry.id), ['cancelled', 'incomplete']);
+await terminal.select('#copy-urls').listeners.click();
+assert.equal(terminal.state.clipboard, 'https://example.invalid/image/ok');
+
+// All five live states keep a single poll going, including the temporary fallback while waiting to retry.
+const live = await browser({saved: savedUpload()});
+const liveRow = live.select('#upload-history').children[0];
+for (const state of ['receiving', 'received', 'queued', 'processing', 'retry_wait']) {
+  const extra = state === 'retry_wait' ? {temporary: true, url: '/image/known', next_retry_at: 1893456000000} : {};
+  live.state.poll = async () => response({id: 'known', state, ...extra});
+  await live.tick();
+  assert.equal(live.timers.length, 1);
+  assert.equal(liveRow.children[2].hidden, false);
+  assert.notEqual(liveRow.children[2].value, 100);
+  assert.equal(live.records()[0].id, 'known');
+}
+assert.match(liveRow.children[1].textContent, /2030/);
+live.state.poll = async () => response({id: 'known', state: 'completed'});
+await live.tick();
+assert.equal(live.timers.length, 0);
+assert.equal(liveRow.children[2].hidden, true);
+await live.select('#copy-urls').listeners.click();
+assert.equal(live.state.clipboard, '', 'An incomplete response cannot reuse a previous temporary URL');
+
+// A retry can race cancellation. A detached control cannot resubmit after the row has changed.
+const retrying = await browser({saved: savedUpload()});
+retrying.state.poll = async () => response({id: 'known', state: 'failed', retryable: true});
+await retrying.tick();
+assert.equal(retrying.timers.length, 0);
+const [, retryStatus, retryProgress, retryUpload] = retrying.select('#upload-history').children[0].children;
+assert.equal(retryUpload.hidden, true);
+const retryConversion = retryStatus.children.find(child => child.textContent === 'Retry conversion');
+let finishRetry;
+retrying.state.poll = () => new Promise(resolve => { finishRetry = resolve; });
+const inFlight = retryConversion.listeners.click();
+const duplicate = retryConversion.listeners.click();
+assert.equal(requests(retrying).length, 2, 'One read and one retry');
+finishRetry(response({id: 'known', state: 'cancelled'}));
+await Promise.all([inFlight, duplicate]);
+assert.match(retryStatus.textContent, /cancelled/i);
+assert.equal(retryProgress.hidden, true);
+retrying.state.poll = async () => response({id: 'known', state: 'queued'});
+await retryConversion.listeners.click();
+assert.equal(requests(retrying).length, 2);
+assert.equal(retrying.timers.length, 0);
+
+// Clearing history or logging out while a poll is in flight invalidates its response.
+for (const control of ['#clear-upload-history', '#logout']) {
+  const late = await browser({saved: savedUpload()});
+  let finish;
+  late.state.poll = () => new Promise(resolve => { finish = resolve; });
+  await late.tick();
+  await late.select(control).listeners.click();
+  finish(response({id: 'known', state: 'processing', temporary: true, url: '/image/known'}));
+  await settle();
+  await late.advance(6);
+  assert.equal(requests(late).length, 1);
+  assert.equal(late.timers.length, 0);
+  assert.equal(late.select('#upload-history').children.length, 0);
+  assert.equal(late.records(1).length, control === '#logout' ? 1 : 0);
+  await late.select('#copy-urls').listeners.click();
+  assert.equal(late.state.clipboard, '');
+}
+
 // Only authoritative ready links reach 100; fallback copying follows selection order across batches.
 const links = await browser();
 await links.upload([file('first.png'), file('second.png')], [
@@ -204,9 +325,9 @@ assert.notEqual(rows[0].children[2].value, 100);
 assert.notEqual(rows[1].children[2].value, 100);
 await links.select('#copy-urls').listeners.click();
 assert.equal(links.state.clipboard, 'https://example.invalid/temporary/first\nhttps://example.invalid/temporary/second');
-links.state.poll = async path => response(path.endsWith('/first') ? {id: 'first', state: 'completed'} : {id: 'second', state: 'completed', url: '/image/second'});
+links.state.poll = async path => response(path.endsWith('/first') ? {id: 'first', state: 'processing'} : {id: 'second', state: 'completed', url: '/image/second'});
 await links.tick();
-assert.notEqual(rows[0].children[2].value, 100, 'Completed without a URL is not ready');
+assert.notEqual(rows[0].children[2].value, 100, 'A pending receipt is not ready');
 await links.tick();
 assert.equal(rows[1].children[2].value, 100);
 links.state.poll = async () => response({id: 'first', state: 'completed', url: '/image/first'});
@@ -220,11 +341,16 @@ assert.equal(links.state.clipboard, '![](https://example.invalid/image/first)\n!
 // A transient poll failure recovers; delayed responses from the old account never enter the new account.
 const polling = await browser();
 await polling.upload([file('pending.png')], [{status: 202, body: {id: 'pending', state: 'queued'}}]);
-let pollCount = 0;
-polling.state.poll = async () => { if (++pollCount === 1) throw new Error('Offline'); return response({id: 'pending', state: 'completed', url: '/image/pending'}); };
+polling.state.poll = async () => { throw new Error('Offline'); };
 await polling.tick();
 assert.match(polling.select('#upload-results').children[0].children[1].textContent, /Cannot refresh/);
 assert.equal(polling.records()[0].id, 'pending');
+polling.state.poll = async () => response({id: 'other', state: 'completed', url: '/image/other'});
+await polling.tick();
+assert.equal(polling.records()[0].id, 'pending');
+await polling.select('#copy-urls').listeners.click();
+assert.equal(polling.state.clipboard, '', 'An unrelated receipt cannot replace a pending upload');
+polling.state.poll = async () => response({id: 'pending', state: 'completed', url: '/image/pending'});
 await polling.tick();
 assert.equal(polling.select('#upload-results').children[0].children[2].value, 100);
 assert.deepEqual(polling.records(), []);
@@ -295,4 +421,4 @@ assert.equal(logoutFailure.select('#upload-results').children.length, 0);
 assert.equal(logoutFailure.select('#upload-history').children.length, 0);
 assert.equal(logoutFailure.records(1)[0].id, 'lost-response');
 
-console.log('Browser recovery passed: account-bound persistence, selective retry cleanup, safe reselection, capacity waits, ordered links, storage failures and polling isolation.');
+console.log('Browser recovery passed: account-bound persistence, selective retry cleanup, safe reselection, capacity waits, ordered links, storage failures, terminal receipts and polling isolation.');
