@@ -83,7 +83,9 @@ func galleryRoutes(router *gin.Engine, authentication *auth.Service, service *up
 		c.JSON(200, gin.H{"deleted": true})
 	}))
 	originalDownload := requireSession(authentication, false, func(session auth.Session, c *gin.Context) {
-		image, reference, file, err := service.OpenOriginal(c.Request.Context(), c.Param("id"), session.User.ID, session.User.Admin)
+		ctx, cancel, writer := fileDownload(c, time.Time{})
+		defer cancel()
+		image, reference, file, err := service.OpenOriginal(ctx, c.Param("id"), session.User.ID, session.User.Admin)
 		if err != nil {
 			galleryError(c, err)
 			return
@@ -104,7 +106,7 @@ func galleryRoutes(router *gin.Engine, authentication *auth.Service, service *up
 		if image.Delivered > 0 {
 			modified = time.UnixMilli(image.Delivered)
 		}
-		http.ServeContent(c.Writer, c.Request, name, modified, file)
+		http.ServeContent(writer, c.Request, name, modified, file)
 	})
 	router.GET("/api/v1/images/:id/original", originalDownload)
 	router.HEAD("/api/v1/images/:id/original", originalDownload)

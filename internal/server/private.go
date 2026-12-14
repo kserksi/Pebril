@@ -398,7 +398,9 @@ func privateContent(service *uploads.Service, grants *pageGrants, role string) g
 			c.JSON(500, gin.H{"error": "internal_error"})
 			return
 		}
-		_, reference, file, err := service.OpenPrivate(c.Request.Context(), id, role)
+		ctx, cancel, writer := fileDownload(c, time.Time{})
+		defer cancel()
+		_, reference, file, err := service.OpenPrivate(ctx, id, role)
 		if err != nil {
 			if errors.Is(err, objectstore.ErrUnavailable) {
 				c.JSON(503, gin.H{"error": "storage_unavailable"})
@@ -426,6 +428,6 @@ func privateContent(service *uploads.Service, grants *pageGrants, role string) g
 		}
 		c.Header("Content-Type", kind)
 		c.Header("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": name}))
-		http.ServeContent(c.Writer, c.Request, name, time.Time{}, file)
+		http.ServeContent(writer, c.Request, name, time.Time{}, file)
 	}
 }

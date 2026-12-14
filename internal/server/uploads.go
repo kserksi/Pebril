@@ -6,7 +6,6 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -42,19 +41,15 @@ func (s *singleFile) Read(p []byte) (int, error) {
 func (s *singleFile) Close() error { return s.part.Close() }
 
 func uploadHandler(service *uploads.Service, user store.User, c *gin.Context) {
-	body := c.Request.Body
-	var reception sync.Mutex
-	active := true
-	defer func() {
-		reception.Lock()
-		active = false
-		reception.Unlock()
-	}()
+	body := &uploadBody{ReadCloser: c.Request.Body, controller: http.NewResponseController(c.Writer), end: time.Now().Add(fileTimeout)}
+	defer body.finish()
 	image, done, err := service.Receive(user.ID, func(maximum int64) (io.ReadCloser, error) {
 		if maximum > int64(^uint64(0)>>1)-65536 {
 			return nil, errors.New("Upload byte limit is too large")
 		}
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maximum+65536)
+		// Keep the acknowledgment writable while the client is sending data.
+		_ = body.controller.SetWriteDeadline(body.end.Add(fileIdleTimeout))
+		c.Request.Body = http.MaxBytesReader(c.Writer, body, maximum+65536)
 		reader, err := c.Request.MultipartReader()
 		if err != nil {
 			return nil, errors.New("A multipart upload is required")
@@ -67,18 +62,11 @@ func uploadHandler(service *uploads.Service, user store.User, c *gin.Context) {
 			return nil, errors.New("A single file field named file is required")
 		}
 		return &singleFile{part: part, reader: reader}, nil
-	}, func() error {
-		reception.Lock()
-		defer reception.Unlock()
-		if !active {
-			return nil
-		}
-		// Unblock reception without applying a deadline to a later keepalive request.
-		controller := http.NewResponseController(c.Writer)
-		_ = controller.SetReadDeadline(time.Now())
-		defer controller.SetReadDeadline(time.Time{})
-		return body.Close()
-	})
+	}, body.interrupt)
+	if err == nil && !waitForVerification(c.Request.Context(), done, body.end) {
+		return
+	}
+	_ = body.controller.SetWriteDeadline(time.Now().Add(fileIdleTimeout))
 	if err != nil {
 		status := 400
 		if uploads.IsCapacity(err) {
@@ -117,29 +105,30 @@ func uploadHandler(service *uploads.Service, user store.User, c *gin.Context) {
 		c.JSON(status, gin.H{"error": message})
 		return
 	}
-	select {
-	case <-done:
-		image, err = service.Result(image.ID, user.ID)
-		if err != nil {
-			c.JSON(500, gin.H{"error": "Cannot read upload result"})
-			return
-		}
-		if image.State == "failed" && image.Format == "" {
-			c.JSON(422, gin.H{"error": image.Error, "id": image.ID})
-			return
-		}
-		if image.State == "completed" {
-			c.JSON(201, image)
-			return
-		}
-		c.JSON(202, image)
-	case <-c.Request.Context().Done():
-		// Receipt and safety verification survive a disconnected browser.
+	image, err = service.Result(image.ID, user.ID)
+	if err != nil {
+		c.JSON(500, gin.H{"error": "Cannot read upload result"})
 		return
 	}
+	uploadResponse(c, image)
 }
+
+func uploadResponse(c *gin.Context, image store.Image) {
+	if image.State == "failed" && image.Format == "" {
+		c.JSON(422, gin.H{"error": image.Error, "id": image.ID})
+		return
+	}
+	if image.State == "completed" {
+		c.JSON(201, image)
+		return
+	}
+	c.JSON(202, image)
+}
+
 func publicImage(service *uploads.Service, cover bool, c *gin.Context) {
-	image, reference, file, err := service.OpenPublic(c.Request.Context(), c.Param("id"), cover)
+	ctx, cancel, writer := fileDownload(c, time.Time{})
+	defer cancel()
+	image, reference, file, err := service.OpenPublic(ctx, c.Param("id"), cover)
 	if err != nil {
 		if errors.Is(err, objectstore.ErrUnavailable) {
 			c.Status(503)
@@ -173,7 +162,7 @@ func publicImage(service *uploads.Service, cover bool, c *gin.Context) {
 	if !image.Temporary && image.Delivered > 0 {
 		modified = time.UnixMilli(image.Delivered)
 	}
-	http.ServeContent(c.Writer, c.Request, "image", modified, file)
+	http.ServeContent(writer, c.Request, "image", modified, file)
 }
 
 func cacheHeader(browser, cdn int64) string {

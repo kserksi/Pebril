@@ -25,16 +25,19 @@ const operationTimeout = 2 * time.Minute
 
 type remote struct {
 	client        *s3.Client
+	download      *http.Client
 	configuration config.S3
 	namespace     string
 }
 
 func newRemote(c config.S3, namespace string, transport aws.HTTPClient) *remote {
+	var download *http.Client
 	if transport == nil {
 		transport = &http.Client{Timeout: 30 * time.Second}
+		download = &http.Client{}
 	}
 	client := s3.NewFromConfig(aws.Config{Region: c.Region, Credentials: credentials.NewStaticCredentialsProvider(c.AccessKeyID, c.SecretAccessKey, c.SessionToken), HTTPClient: transport, RetryMaxAttempts: 3, RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired, ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired}, func(o *s3.Options) { o.BaseEndpoint = aws.String(c.Endpoint); o.UsePathStyle = c.Addressing == "path" })
-	return &remote{client: client, configuration: c, namespace: namespace}
+	return &remote{client: client, download: download, configuration: c, namespace: namespace}
 }
 func (r *remote) key(hash string) string { return r.configuration.Prefix + "objects/" + hash }
 func (r *remote) marker() string         { return r.configuration.Prefix + "pebril-namespace.json" }
@@ -222,6 +225,48 @@ type remoteFile struct {
 	closed       bool
 }
 
+// A regular HTTP client timeout includes time spent waiting for a downstream
+// reader. Only streamed downloads with a caller-supplied hard deadline may
+// outlive it. Keep the header timeout and bound idle reads independently.
+func (f *remoteFile) getObject(input *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+	if _, bounded := f.ctx.Deadline(); !bounded || f.remote.download == nil {
+		return f.remote.client.GetObject(f.ctx, input)
+	}
+	ctx, cancel := context.WithCancel(f.ctx)
+	timer := time.AfterFunc(30*time.Second, cancel)
+	result, err := f.remote.client.GetObject(ctx, input, func(o *s3.Options) {
+		o.HTTPClient = f.remote.download
+	})
+	if err != nil {
+		timer.Stop()
+		cancel()
+		return nil, err
+	}
+	timer.Reset(15 * time.Second)
+	result.Body = &downloadBody{ReadCloser: result.Body, idle: timer, cancel: cancel}
+	return result, nil
+}
+
+type downloadBody struct {
+	io.ReadCloser
+	idle   *time.Timer
+	cancel context.CancelFunc
+}
+
+func (b *downloadBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.idle.Reset(15 * time.Second)
+	}
+	return n, err
+}
+
+func (b *downloadBody) Close() error {
+	b.idle.Stop()
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
 func (f *remoteFile) Read(p []byte) (int, error) {
 	if f.closed {
 		return 0, os.ErrClosed
@@ -237,7 +282,7 @@ func (f *remoteFile) Read(p []byte) (int, error) {
 		if f.offset > 0 {
 			input.Range = aws.String(fmt.Sprintf("bytes=%d-", f.offset))
 		}
-		result, err := f.remote.client.GetObject(f.ctx, input)
+		result, err := f.getObject(input)
 		if err != nil {
 			return 0, ErrUnavailable
 		}

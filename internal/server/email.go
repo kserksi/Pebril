@@ -60,7 +60,9 @@ func emailRoutes(router *gin.Engine, service *auth.Service) {
 			if err != nil {
 				remote = c.Request.RemoteAddr
 			}
-			challenge, secondCode, err := service.StartEmail(c.Request.Context(), purpose, username, address, remote, session)
+			ctx, cancel := mailOperation(c)
+			defer cancel()
+			challenge, secondCode, err := service.StartEmail(ctx, purpose, username, address, remote, session)
 			if err != nil {
 				emailError(c, err)
 				return

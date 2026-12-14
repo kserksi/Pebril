@@ -107,7 +107,9 @@ func administrationRoutes(router *gin.Engine, service *auth.Service) {
 			return
 		}
 		if sendEmail {
-			user, sent, err := service.ResetPasswordAndMail(c.Request.Context(), session.User.ID, id, password)
+			ctx, cancel := mailOperation(c)
+			defer cancel()
+			user, sent, err := service.ResetPasswordAndMail(ctx, session.User.ID, id, password)
 			if errors.Is(err, auth.ErrMailUnavailable) || errors.Is(err, auth.ErrEmailPrimary) {
 				emailError(c, err)
 				return

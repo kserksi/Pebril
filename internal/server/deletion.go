@@ -123,7 +123,9 @@ func deletionRoutes(router *gin.Engine, service *auth.Service, upload *uploads.S
 	}
 	group.GET("/attempts/:attempt/files/:image", func(c *gin.Context) {
 		g := c.MustGet("exportGrant").(store.ExportSession)
-		ref, f, err := upload.OpenExport(c.Request.Context(), g, c.Param("attempt"), c.Param("image"))
+		ctx, cancel, writer := fileDownload(c, time.UnixMilli(g.Expires))
+		defer cancel()
+		ref, f, err := upload.OpenExport(ctx, g, c.Param("attempt"), c.Param("image"))
 		if err != nil {
 			exportError(c, err)
 			return
@@ -133,28 +135,8 @@ func deletionRoutes(router *gin.Engine, service *auth.Service, upload *uploads.S
 		c.Header("Content-Length", strconv.FormatInt(ref.Bytes, 10))
 		c.Header("Content-Disposition", "attachment")
 		c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
-		writer := exportWriter{ResponseWriter: c.Writer, deadline: time.UnixMilli(g.Expires)}
 		_, _ = io.CopyN(writer, f, ref.Bytes)
 	})
-}
-
-type exportWriter struct {
-	gin.ResponseWriter
-	deadline time.Time
-}
-
-func (w exportWriter) Write(p []byte) (int, error) {
-	now := time.Now()
-	if !now.Before(w.deadline) {
-		return 0, store.ErrExportUnavailable
-	}
-	controller := http.NewResponseController(w.ResponseWriter)
-	limit := now.Add(15 * time.Second)
-	if w.deadline.Before(limit) {
-		limit = w.deadline
-	}
-	_ = controller.SetWriteDeadline(limit)
-	return w.ResponseWriter.Write(p)
 }
 
 func exportError(c *gin.Context, err error) {
