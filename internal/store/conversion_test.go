@@ -336,3 +336,52 @@ SELECT printf('%032x',n),2,CASE n%5 WHEN 0 THEN 'receiving' WHEN 1 THEN 'receive
 		t.Fatal("Manual retry did not occupy its reacquired site slot", err)
 	}
 }
+
+func TestConversionRetryDeadlineAndFailure(t *testing.T) {
+	policy := config.Defaults()
+	policy.StaticFormat = "avif"
+	db, image := conversionFixture(t, policy)
+	if retry, err := db.NextConversionRetry(t.Context(), false); err != nil || !retry.IsZero() {
+		t.Fatalf("empty retry queue: %v %v", retry, err)
+	}
+	if err := db.ConversionFailed(image, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if retry, err := db.NextConversionRetry(t.Context(), true); err != nil || !retry.IsZero() {
+		t.Fatalf("restricted retry scheduled: %v %v", retry, err)
+	}
+	due := time.Now().Add(time.Second).UnixMilli()
+	if _, err := db.DB.Exec("INSERT INTO images(id,user_id,state,policy,created_at,next_run) SELECT ?,user_id,state,policy,created_at,? FROM images WHERE id=?", strings.Repeat("c", 32), due, image.ID); err != nil {
+		t.Fatal(err)
+	}
+	if retry, err := db.NextConversionRetry(t.Context(), false); err != nil || retry.UnixMilli() != due {
+		t.Fatalf("earliest retry: %v %v", retry, err)
+	}
+	if err := db.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NextConversionRetry(t.Context(), false); err == nil {
+		t.Fatal("database failure treated as empty retry queue")
+	}
+}
+
+func TestClaimConversionReadFailureRollsBack(t *testing.T) {
+	db, image := conversionFixture(t, config.Defaults())
+	if err := db.RequeueConversion(image.ID, image.Generation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec("UPDATE images SET policy=? WHERE id=?", []byte("{"), image.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ClaimConversion(image.ID); err == nil {
+		t.Fatal("invalid policy accepted")
+	}
+	var state string
+	var generation int64
+	if err := db.DB.QueryRow("SELECT state,generation FROM images WHERE id=?", image.ID).Scan(&state, &generation); err != nil {
+		t.Fatal(err)
+	}
+	if state != "queued" || generation != image.Generation {
+		t.Fatalf("failed claim changed task: %s %d", state, generation)
+	}
+}

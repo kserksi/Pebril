@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"strings"
@@ -54,26 +55,60 @@ func readFiles(q interface {
 	}
 	return files, rows.Err()
 }
+
+// Apply the same restricted-mode filter to ready work and future retry deadlines.
+func (s *Store) conversionFilter() string {
+	filter := "(NOT ? OR (format!='avif' AND (frames>1 OR json_extract(policy,'$.policy.static_format')!='avif')))"
+	if s.Backend() == "mysql" {
+		filter = strings.ReplaceAll(filter, "json_extract(policy,'$.policy.static_format')", "JSON_UNQUOTE(JSON_EXTRACT(CAST(policy AS JSON),'$.policy.static_format'))")
+	}
+	return filter
+}
+
 func (s *Store) NextConversion(afterUser int64, restricted bool) (string, error) {
 	var id string
-	query := `SELECT id FROM images WHERE (state='queued' OR (state='retry_wait' AND next_run<=?)) AND (NOT ? OR (format!='avif' AND (frames>1 OR json_extract(policy,'$.policy.static_format')!='avif'))) ORDER BY CASE WHEN state='queued' THEN 0 ELSE 1 END,CASE WHEN user_id>? THEN 0 ELSE 1 END,user_id,created_at,id LIMIT 1`
-	if s.Backend() == "mysql" {
-		query = strings.ReplaceAll(query, "json_extract(policy,'$.policy.static_format')", "JSON_UNQUOTE(JSON_EXTRACT(CAST(policy AS JSON),'$.policy.static_format'))")
-	}
+	query := "SELECT id FROM images WHERE (state='queued' OR (state='retry_wait' AND next_run<=?)) AND " + s.conversionFilter() +
+		" ORDER BY CASE WHEN state='queued' THEN 0 ELSE 1 END,CASE WHEN user_id>? THEN 0 ELSE 1 END,user_id,created_at,id LIMIT 1"
 	err := s.DB.QueryRow(query, time.Now().UnixMilli(), restricted, afterUser).Scan(&id)
 	return id, err
 }
+
+// NextConversionRetry returns the zero time when no eligible retry is pending.
+func (s *Store) NextConversionRetry(ctx context.Context, restricted bool) (time.Time, error) {
+	var deadline sql.NullInt64
+	err := s.DB.QueryRowContext(ctx, "SELECT MIN(next_run) FROM images WHERE state='retry_wait' AND "+s.conversionFilter(), restricted).Scan(&deadline)
+	if err != nil || !deadline.Valid {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(deadline.Int64), nil
+}
+
 func (s *Store) ClaimConversion(id string) (Image, error) {
-	result, err := s.DB.Exec("UPDATE images SET state='processing',generation=generation+1 WHERE id=? AND (state='queued' OR (state='retry_wait' AND next_run<=?))", id, time.Now().UnixMilli())
+	// Roll back the claim if reading its task data fails. Otherwise a failed
+	// read leaves a processing row without a worker until the next restart.
+	tx, err := s.DB.Begin()
 	if err != nil {
 		return Image{}, err
 	}
-	n, _ := result.RowsAffected()
+	defer tx.Rollback()
+	result, err := tx.Exec("UPDATE images SET state='processing',generation=generation+1 WHERE id=? AND (state='queued' OR (state='retry_wait' AND next_run<=?))", id, time.Now().UnixMilli())
+	if err != nil {
+		return Image{}, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return Image{}, err
+	}
 	if n != 1 {
 		return Image{}, sql.ErrNoRows
 	}
-	return s.Image(id)
+	image, err := readImage(tx, id)
+	if err != nil {
+		return Image{}, err
+	}
+	return image, tx.Commit()
 }
+
 func (s *Store) RequeueConversion(id string, generation int64) error {
 	_, err := s.DB.Exec("UPDATE images SET state='queued',next_run=0 WHERE id=? AND generation=? AND state='processing'", id, generation)
 	return err

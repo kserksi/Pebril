@@ -339,3 +339,27 @@ func TestMaximumConcurrencyRecoveryDoesNotOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestSchedulingChangesNotifyOnlyOnTransitions(t *testing.T) {
+	m, memory, _ := testMonitor(3)
+	for _, step := range []struct {
+		used    uint64
+		changed bool
+	}{{70, false}, {85, true}, {95, true}, {99, false}, {35, true}, {35, false}} {
+		changed := m.SchedulingChanged()
+		memory.Used = step.used
+		if err := m.sample(false); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-changed:
+			if !step.changed {
+				t.Fatalf("spurious notification at %d%%", step.used)
+			}
+		default:
+			if step.changed {
+				t.Fatalf("missed change at %d%%", step.used)
+			}
+		}
+	}
+}

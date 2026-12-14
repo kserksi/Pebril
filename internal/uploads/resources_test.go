@@ -22,9 +22,10 @@ import (
 )
 
 type uploadResourceState struct {
-	mu     sync.Mutex
-	state  resources.State
-	polled chan struct{}
+	mu      sync.Mutex
+	state   resources.State
+	polled  chan struct{}
+	changed chan struct{}
 }
 
 func (r *uploadResourceState) State() resources.State {
@@ -37,10 +38,19 @@ func (r *uploadResourceState) State() resources.State {
 	return r.state
 }
 
+func (r *uploadResourceState) SchedulingChanged() <-chan struct{} { return r.changed }
+
 func (r *uploadResourceState) set(concurrency int, cooldown bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.state.Concurrency == concurrency && r.state.Cooldown == cooldown {
+		return
+	}
 	r.state = resources.State{Concurrency: concurrency, Cooldown: cooldown}
+	select {
+	case r.changed <- struct{}{}:
+	default:
+	}
 }
 
 func resourceUploadFixture(t *testing.T, cooldown bool) (*Service, *uploadResourceState, int64) {
@@ -68,7 +78,7 @@ func resourceUploadFixture(t *testing.T, cooldown bool) (*Service, *uploadResour
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := &uploadResourceState{state: resources.State{Concurrency: 2, Cooldown: cooldown}, polled: make(chan struct{}, 128)}
+	state := &uploadResourceState{state: resources.State{Concurrency: 2, Cooldown: cooldown}, polled: make(chan struct{}, 128), changed: make(chan struct{}, 1)}
 	s, err := NewWithResources(db, m, d, "/bin/false", nativeprobe.Result{}, state)
 	if err != nil {
 		t.Fatal(err)
@@ -198,6 +208,11 @@ func resourceWait(t *testing.T, description string, condition func() bool) {
 
 func resourceSchedulerPoll(t *testing.T, s *Service, state *uploadResourceState) {
 	t.Helper()
+	resourceSchedulerPass(t, s, state, s.signalConversion)
+}
+
+func resourceSchedulerPass(t *testing.T, s *Service, state *uploadResourceState, trigger func()) {
+	t.Helper()
 	for {
 		select {
 		case <-state.polled:
@@ -206,10 +221,10 @@ func resourceSchedulerPoll(t *testing.T, s *Service, state *uploadResourceState)
 		}
 		break
 	}
-	s.signalConversion()
+	trigger()
 	select {
 	case <-state.polled:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Second):
 		t.Fatal("scheduler did not poll resource state")
 	}
 	// Scheduler reads resource state while holding this lock; wait for that pass to finish.
@@ -235,8 +250,7 @@ func TestResourceCooldownRunningWorkManualCapAndQueuedRecovery(t *testing.T) {
 			t.Fatalf("cooldown dispatched queued work: %+v, %v", image, err)
 		}
 	}
-	resource.set(2, false)
-	s.signalConversion()
+	resourceSchedulerPass(t, s, resource, func() { resource.set(2, false) })
 	started := func(id string) bool {
 		_, err := os.Stat(filepath.Join(s.conversionsDir(), id, "started"))
 		return err == nil
@@ -257,8 +271,7 @@ func TestResourceCooldownRunningWorkManualCapAndQueuedRecovery(t *testing.T) {
 		t.Fatal("cooldown started a new queued conversion")
 	}
 	// A manual reduction still applies even though cooldown itself preserves running work.
-	resourceConfigureConcurrency(t, s.Manager, s.Deployment, 1)
-	s.signalConversion()
+	resourceSchedulerPass(t, s, resource, func() { resourceConfigureConcurrency(t, s.Manager, s.Deployment, 1) })
 	resourceWait(t, "manual concurrency reduction did not requeue the excess worker", func() bool {
 		image, err := s.DB.Image(second)
 		return err == nil && image.State == "queued" && !started(second)
@@ -277,8 +290,7 @@ func TestResourceCooldownRunningWorkManualCapAndQueuedRecovery(t *testing.T) {
 			t.Fatalf("cooldown consumed queued work: %+v, %v", image, err)
 		}
 	}
-	resource.set(1, false)
-	s.signalConversion()
+	resourceSchedulerPass(t, s, resource, func() { resource.set(1, false) })
 	resourceWait(t, "requeued worker did not restart after recovery", func() bool {
 		image, err := s.DB.Image(second)
 		return err == nil && image.State == "processing" && image.Generation == 2 && started(second)
@@ -341,5 +353,22 @@ func TestRestrictedRestorationKeepsReceivedAVIF(t *testing.T) {
 	var captured []byte
 	if err = service.DB.DB.QueryRow("SELECT policy FROM images WHERE id=?", id).Scan(&captured); err != nil || !bytes.Equal(before, captured) {
 		t.Fatal("Restoration rewrote accepted policy", err)
+	}
+}
+
+func TestSchedulerUsesRetryDeadlineAfterCooldown(t *testing.T) {
+	s, resource, user := resourceUploadFixture(t, true)
+	id := resourceQueuedImage(t, s, user, 1)
+	due := time.Now().Add(450 * time.Millisecond).UnixMilli()
+	if _, err := s.DB.DB.Exec("UPDATE images SET state='retry_wait',next_run=? WHERE id=?", due, id); err != nil {
+		t.Fatal(err)
+	}
+	resourceSchedulerPass(t, s, resource, func() { resource.set(1, false) })
+	resourceWait(t, "retry did not dispatch", func() bool {
+		image, err := s.DB.Image(id)
+		return err == nil && image.Generation == 1
+	})
+	if late := time.Now().UnixMilli() - due; late < 0 || late > 1500 {
+		t.Fatalf("retry dispatched %dms after its deadline", late)
 	}
 }

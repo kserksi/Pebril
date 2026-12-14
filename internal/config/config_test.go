@@ -151,3 +151,49 @@ func TestRestrictedSnapshotRetainsConfiguredAVIFTarget(t *testing.T) {
 		t.Fatal("Restriction bypassed original AVIF deployment validation")
 	}
 }
+
+func TestConcurrencyChangeNotification(t *testing.T) {
+	d := testDeployment(t)
+	m, err := New(d, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	first, second := m.ConcurrencyChanged(), m.ConcurrencyChanged()
+	reload := func(data string, valid bool) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(d.Root, "config.json"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Reload(); (err == nil) != valid {
+			t.Fatalf("configuration reload: %v", err)
+		}
+	}
+	reload("{\"conversion_concurrency\":0}", false)
+	reload("{\"static_quality\":75}", true)
+	select {
+	case <-first:
+		t.Fatal("invalid or unrelated change notified scheduler")
+	default:
+	}
+	reload("{\"conversion_concurrency\":2}", true)
+	for _, ch := range []<-chan struct{}{first, second} {
+		select {
+		case <-ch:
+		default:
+			t.Fatal("missed concurrency reduction")
+		}
+	}
+	next := m.ConcurrencyChanged()
+	select {
+	case <-next:
+		t.Fatal("subscriber received a stale event")
+	default:
+	}
+	reload("{\"conversion_concurrency\":3}", true)
+	select {
+	case <-next:
+	default:
+		t.Fatal("missed concurrency increase")
+	}
+}

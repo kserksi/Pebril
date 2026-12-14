@@ -69,12 +69,13 @@ type Snapshot struct {
 	Policy   Runtime `json:"policy"`
 }
 type Manager struct {
-	path       string
-	deployment Deployment
-	current    atomic.Pointer[Snapshot]
-	storage    Storage
-	watcher    *fsnotify.Watcher
-	mu         sync.Mutex
+	path               string
+	deployment         Deployment
+	current            atomic.Pointer[Snapshot]
+	storage            Storage
+	watcher            *fsnotify.Watcher
+	concurrencyChanged chan struct{}
+	mu                 sync.Mutex
 }
 
 func Defaults() Runtime {
@@ -368,6 +369,18 @@ func (m *Manager) Snapshot() Snapshot {
 	}
 	return s
 }
+
+// ConcurrencyChanged closes on the next change to the configured worker limit.
+// Subscribe before reading Snapshot so a concurrent reload cannot be missed.
+func (m *Manager) ConcurrencyChanged() <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.concurrencyChanged == nil {
+		m.concurrencyChanged = make(chan struct{})
+	}
+	return m.concurrencyChanged
+}
+
 func (m *Manager) Reload() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -380,6 +393,10 @@ func (m *Manager) Reload() error {
 	}
 	old := m.current.Load()
 	m.current.Store(&Snapshot{Revision: old.Revision + 1, Policy: r})
+	if old.Policy.ConversionConcurrency != r.ConversionConcurrency && m.concurrencyChanged != nil {
+		close(m.concurrencyChanged)
+		m.concurrencyChanged = nil
+	}
 	return nil
 }
 func (m *Manager) Watch(onResult func(error)) error {

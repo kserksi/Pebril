@@ -2,6 +2,7 @@ package uploads
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -59,16 +60,28 @@ func (s *Service) startScheduler() error {
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
+		// The timer is a safety net for missed signals and external queue changes.
+		// Normal work is driven by enqueue, completion, policy and resource events.
+		const recoveryInterval = 3 * time.Second
+		timer := time.NewTimer(0)
+		defer timer.Stop()
+		var limitChanged, resourcesChanged <-chan struct{}
 		var lastUser int64
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 			case <-s.queue.wake:
+			case <-limitChanged:
+			case <-resourcesChanged:
 			}
+			// Subscribe before observing the state, including on the first pass.
+			limitChanged = s.Manager.ConcurrencyChanged()
+			if source, ok := s.Resources.(interface{ SchedulingChanged() <-chan struct{} }); ok {
+				resourcesChanged = source.SchedulingChanged()
+			}
+			delay := recoveryInterval
 			s.queue.mu.Lock()
 			limit := s.Manager.Snapshot().Policy.ConversionConcurrency
 			cooldown := false
@@ -96,7 +109,20 @@ func (s *Service) startScheduler() error {
 			}
 			for !cooldown && len(s.queue.jobs) < limit && s.ctx.Err() == nil {
 				id, e := s.DB.NextConversion(lastUser, s.Deployment.Restricted)
+				if errors.Is(e, sql.ErrNoRows) {
+					var retry time.Time
+					retry, e = s.DB.NextConversionRetry(s.ctx, s.Deployment.Restricted)
+					if e == nil {
+						if !retry.IsZero() {
+							delay = min(delay, time.Until(retry))
+						}
+						break
+					}
+				}
 				if e != nil {
+					if s.ctx.Err() == nil {
+						slog.Error("Cannot query conversion queue")
+					}
 					break
 				}
 				if _, busy := s.queue.jobs[id]; busy {
@@ -104,6 +130,9 @@ func (s *Service) startScheduler() error {
 				}
 				image, e := s.DB.ClaimConversion(id)
 				if e != nil {
+					if !errors.Is(e, sql.ErrNoRows) {
+						slog.Error("Cannot claim conversion")
+					}
 					break
 				}
 				lastUser = image.UserID
@@ -114,9 +143,9 @@ func (s *Service) startScheduler() error {
 				go s.runConversion(ctx, cancel, image, done)
 			}
 			s.queue.mu.Unlock()
+			timer.Reset(delay)
 		}
 	}()
-	s.signalConversion()
 	return nil
 }
 func (s *Service) runConversion(ctx context.Context, cancel context.CancelFunc, image store.Image, done chan struct{}) {

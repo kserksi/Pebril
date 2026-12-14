@@ -31,17 +31,18 @@ type State struct {
 
 // Monitor gates new work; cooldown never cancels work already in progress.
 type Monitor struct {
-	mu         sync.Mutex
-	state      State
-	configured func() int
-	paths      []string
-	readMemory func() (Memory, error)
-	readDisk   func(string) (diskUsage, error)
-	diskLast   map[int]diskUsage
-	fault      bool
-	active     map[string]Warning
-	cancel     context.CancelFunc
-	done       chan struct{}
+	mu                sync.Mutex
+	state             State
+	schedulingChanged chan struct{}
+	configured        func() int
+	paths             []string
+	readMemory        func() (Memory, error)
+	readDisk          func(string) (diskUsage, error)
+	diskLast          map[int]diskUsage
+	fault             bool
+	active            map[string]Warning
+	cancel            context.CancelFunc
+	done              chan struct{}
 }
 
 func NewMonitor(ctx context.Context, configured func() int, restricted bool, paths []string) (*Monitor, error) {
@@ -87,6 +88,17 @@ func (m *Monitor) cap() int {
 	return max(1, m.configured())
 }
 
+// SchedulingChanged closes when a sample changes cooldown or available workers.
+// Subscribe before reading State and subscribe again after each change.
+func (m *Monitor) SchedulingChanged() <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.schedulingChanged == nil {
+		m.schedulingChanged = make(chan struct{})
+	}
+	return m.schedulingChanged
+}
+
 func (m *Monitor) State() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -112,6 +124,7 @@ func (m *Monitor) sample(startup bool) error {
 	warnings := m.diskWarnings()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	previousLimit, previousCooldown := m.state.Concurrency, m.state.Cooldown
 	cap := m.cap()
 	m.state.Concurrency = min(m.state.Concurrency, cap)
 	if err != nil {
@@ -143,6 +156,10 @@ func (m *Monitor) sample(startup bool) error {
 		warnings = append(warnings, Warning{"memory-cooldown", "Memory cooldown is active. New uploads and conversions are paused until usage is below 40%."})
 	} else if atLeast(memory.Used, memory.Limit, 80) {
 		warnings = append(warnings, Warning{"memory-pressure", "Memory usage is at least 80%; conversion concurrency is being reduced."})
+	}
+	if (previousLimit != m.state.Concurrency || previousCooldown != m.state.Cooldown) && m.schedulingChanged != nil {
+		close(m.schedulingChanged)
+		m.schedulingChanged = nil
 	}
 	m.updateWarnings(warnings)
 	return nil
