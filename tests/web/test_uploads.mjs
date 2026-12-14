@@ -21,7 +21,10 @@ class XMLHttpRequest {
  send(body){this.upload.onprogress({lengthComputable:true,loaded:5,total:10});queueMicrotask(()=>{const svg=body.file.name.endsWith('.svg');this.status=svg?201:202;this.responseText=JSON.stringify(svg?{id:'1',state:'completed',url:'/image/1'}:{id:'2',state:'queued'});this.onload();});}
 }
 const timers=[];let currentImage={id:'2',state:'queued'};
-const context=vm.createContext({alert:message=>alerts.push(message),setInterval(){},setTimeout:callback=>timers.push(callback),document,FormData,XMLHttpRequest,URL,location:{href:'https://example.invalid/'},navigator:{clipboard:{async writeText(value){clipboard=value;}}},localStorage:{getItem:key=>saved.get(key),setItem:(key,value)=>saved.set(key,value)},fetch:async path=>({ok:true,json:async()=>path.includes('/images?')?{images:[],total:0}:path.includes('/uploads/')?currentImage:path.endsWith('/status')?{version:'test',config_revision:1,sqlite:true,native:{svg:true,gif:true}}:{initialized:true,user,csrf:'fixture'}})});
+const context=vm.createContext({AbortController,alert:message=>alerts.push(message),setInterval(){},
+  setTimeout(callback) { timers.push(callback); return callback; },
+  clearTimeout(callback) { const index = timers.indexOf(callback); if (index >= 0) timers.splice(index, 1); },
+  document,FormData,XMLHttpRequest,URL,location:{href:'https://example.invalid/'},navigator:{clipboard:{async writeText(value){clipboard=value;}}},localStorage:{getItem:key=>saved.get(key),setItem:(key,value)=>saved.set(key,value)},fetch:async path=>({ok:true,json:async()=>path.includes('/images?')?{images:[],total:0}:path.includes('/uploads/')?currentImage:path.endsWith('/status')?{version:'test',config_revision:1,sqlite:true,native:{svg:true,gif:true}}:{initialized:true,user,csrf:'fixture'}})});
 vm.runInContext(fs.readFileSync(new URL('../../internal/server/web/app.js',import.meta.url),'utf8'),context);
 await new Promise(resolve=>setImmediate(resolve));
 assert(document.querySelector('#upload-history').children.some(row=>row.children[0].textContent==='owner-one-file'));

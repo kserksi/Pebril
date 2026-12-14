@@ -51,6 +51,7 @@ const galleryDetail = document.querySelector('#gallery-detail');
 let uploading = false;
 let accountRefreshing = false;
 let signingOut = false;
+const receipts = receiptQueue();
 
 let emailAvailable = false;
 let emailOpen = '';
@@ -287,11 +288,11 @@ emailForm.addEventListener('submit', async event => {
     accountStatus.textContent = purpose === 'password' || purpose === 'recover' ? 'Password updated. Sign in with your new password.' : 'Verified email settings saved.';
   });
 });
-async function api(path, method = 'GET', data) {
+async function api(path, method = 'GET', data, signal) {
   const revision = sessionRevision;
   const authenticated = Boolean(account);
-  const response = await fetch(`/api/v1/${path}`, {method, cache:'no-store', headers:{'Content-Type':'application/json', 'X-CSRF-Token':csrf}, body:data ? JSON.stringify(data) : undefined});
-  if (response.status === 401 && authenticated && revision === sessionRevision) {
+  const response = await fetch(`/api/v1/${path}`, {method, signal, cache:'no-store', headers:{'Content-Type':'application/json', 'X-CSRF-Token':csrf}, body:data ? JSON.stringify(data) : undefined});
+  if (response.status === 401 && !signal?.aborted && authenticated && revision === sessionRevision) {
     expireSession();
     throw new Error('Your session has expired. Sign in again.');
   }
@@ -315,7 +316,7 @@ function applyAccount(value) {
   // Another tab can replace the session without changing the account ID.
   const changed = account?.id !== next?.id || (next && csrf !== (value.csrf || ''));
   emailAvailable = value.email_available ?? emailAvailable;
-  if (changed) savePending();
+  if (changed) { savePending(); receipts.reset(); }
   account = next;
   if (changed) {
     sessionRevision++;
@@ -373,8 +374,11 @@ async function refreshAccount() {
   try { await loadAccount(false); } catch { /* A network failure does not prove session revocation. */ }
   finally { accountRefreshing = false; }
 }
-setInterval(() => { if (!document.hidden) refreshAccount(); }, 5000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAccount(); });
+setInterval(() => { if (!document.hidden && !receipts.flush()) refreshAccount(); }, 5000);
+document.addEventListener('visibilitychange', () => {
+  receipts.visibilityChanged();
+  if (!document.hidden && !receipts.flush()) refreshAccount();
+});
 function renderAccountMode() {
   document.querySelector('#account-submit').textContent = initializing ? 'Create administrator' : registering ? (registration.operation?.challenge ? 'Register' : 'Send verification code') : 'Sign in';
   document.querySelector('#account-mode').hidden = initializing || Boolean(account) || !emailAvailable;
@@ -414,12 +418,14 @@ form.addEventListener('submit', async event => {
 });
 document.querySelector('#logout').addEventListener('click', async () => {
   const owner = account?.id;
-  signingOut = true; sessionRevision++; accountRequest++; closeEmailPanel(); clearAdmin(); clearGallery();
+  signingOut = true;
+  savePending(); receipts.reset();
+  sessionRevision++; accountRequest++; closeEmailPanel(); clearAdmin(); clearGallery();
   try { await api('logout', 'POST'); document.querySelector('#upload-token').textContent = ''; await loadAccount(); }
   catch (error) {
     await loadAccount().catch(() => {});
     if (account?.id === owner) {
-      for (const row of [...historyRows, ...results]) if (row.image && !imageFinished(row.image)) watchImage(row, owner);
+      for (const row of [...historyRows, ...results]) if (row.image && !imageFinished(row.image)) receipts.watch(row, owner);
     }
     accountStatus.textContent = error.message;
   } finally { signingOut = false; }
@@ -640,19 +646,23 @@ function savePending() {
       if (error instanceof SyntaxError || error.message === 'Invalid local history') records = [];
       else throw error;
     }
+    const byKey = new Map(records.map(record => [record.key, record]));
     const saved = [];
+    let changed = false;
     for (const row of [...historyRows, ...results]) {
-      const index = records.findIndex(record => record.key === row.key);
-      if (row.persisted && index < 0) row.forgotten = true;
+      const prior = byKey.get(row.key);
+      if (row.persisted && !prior) row.forgotten = true;
       if (row.forgotten || imageState(row.image).ready) {
-        if (index >= 0) records.splice(index, 1);
+        if (byKey.delete(row.key)) changed = true;
         continue;
       }
-      const record = {key: row.key, name: row.name, size: row.size, lastModified: row.lastModified, id: row.image?.id || records[index]?.id || null};
-      if (index >= 0) records[index] = record; else records.push(record);
+      const id = row.image?.id || prior?.id || null;
+      if (prior && id === prior.id) continue;
+      byKey.set(row.key, {key: row.key, name: row.name, size: row.size, lastModified: row.lastModified, id});
+      changed = true;
       saved.push(row);
     }
-    localStorage.setItem(`pebril-upload-failures-${account.id}`, JSON.stringify(records));
+    if (changed) localStorage.setItem(`pebril-upload-failures-${account.id}`, JSON.stringify([...byKey.values()]));
     for (const row of saved) row.persisted = true;
     historyStorageError = '';
   } catch { historyStorageError = 'Browser storage is unavailable; these records cannot be restored after leaving this page.'; }
@@ -685,7 +695,7 @@ function restorePending() {
     if (typeof record.id === 'string' && record.id) {
       row.image = {id: record.id, state: 'checking'};
       row.progress.removeAttribute('value'); row.status.textContent = 'Checking the server record...';
-      watchImage(row, account.id);
+      receipts.watch(row, account.id);
     } else {
       row.failed = true; row.progress.hidden = true;
       row.status.textContent = 'Incomplete or unconfirmed upload. Check the gallery first; selecting the original file starts another upload from zero.';
@@ -729,7 +739,7 @@ async function sendRows(rows) {
           const image = await uploadFile(row.file, row);
           if (revision !== sessionRevision || row.deleted) break;
           row.image = image; renderImage(row);
-          if (!imageFinished(image)) watchImage(row, account.id);
+          if (!imageFinished(image)) receipts.watch(row, account.id);
           break;
         } catch (error) {
           if (revision !== sessionRevision || row.deleted) break;
@@ -743,7 +753,7 @@ async function sendRows(rows) {
         }
       }
       if (revision !== sessionRevision) break;
-      row.file = null; savePending(); updateTotal();
+      row.file = null; updateTotal();
     }
   } finally {
     if (revision === sessionRevision) {
@@ -756,7 +766,7 @@ async function sendRows(rows) {
 document.querySelector('#clear-upload-history').addEventListener('click', () => {
   if (!account) return;
   for (const row of [...historyRows, ...results]) row.forgotten = true;
-  for (const row of historyRows) row.deleted = true;
+  for (const row of historyRows) { row.deleted = true; receipts.stop(row); }
   historyRows.splice(0); document.querySelector('#upload-history').replaceChildren();
   try { localStorage.setItem(`pebril-upload-failures-${account.id}`, '[]'); historyStorageError = ''; }
   catch { historyStorageError = 'Browser storage is unavailable; local history could not be cleared.'; }
@@ -799,7 +809,7 @@ function imageFinished(image) {
 function currentReceipt(row, image, revision) {
   return !row.deleted && revision === sessionRevision && row.image === image;
 }
-function renderImage(row) {
+function renderImage(row, persist = true) {
   if (row.deleted) return;
   const image = row.image;
   const state = imageState(image);
@@ -837,7 +847,7 @@ function renderImage(row) {
           if (updated.id !== image.id) throw new Error('Unexpected upload record.');
           row.image = updated;
           renderImage(row);
-          if (!imageFinished(updated)) watchImage(row, account.id);
+          if (!imageFinished(updated)) receipts.watch(row, account.id);
         } catch (error) {
           if (currentReceipt(row, image, revision)) row.status.append(` Retry rejected: ${error.message}`);
         } finally { button.disabled = false; }
@@ -845,31 +855,113 @@ function renderImage(row) {
       row.status.append(' ',button);
     }
   }
-  savePending();updateTotal();
+  if (persist) savePending();
+  updateTotal();
 }
-async function watchImage(row, owner) {
-  const revision = sessionRevision;
-  let image = row.image;
-  const current = () => currentReceipt(row, image, revision) && account?.id === owner;
-  while (current() && !imageFinished(image)) {
-    await new Promise(resolve => setTimeout(resolve, 1000));
-    if (!current()) return;
-    try {
-      const updated = await api(`uploads/${image.id}`);
-      if (!current()) return;
-      if (updated.id !== image.id) throw new Error('Unexpected upload record.');
-      image = updated;
-      row.image = image;
-      renderImage(row);
-    } catch (error) {
-      if (!current()) return;
-      row.status.textContent = `Cannot refresh processing result: ${error.message}`;
-      if ([403, 404].includes(error.status)) {
-        row.failed = true; row.progress.hidden = true; offerReceptionRetry(row); savePending(); updateTotal(); return;
-      }
+// Receipt requests share a bounded queue. File submissions remain strictly serial.
+function receiptQueue() {
+  const jobs = new Map();
+  const ready = new Set();
+  const limit = 6;
+  let active = 0;
+  let pendingWrite = false;
+  let pendingRefresh = false;
+
+  function current(job) {
+    return jobs.get(job.row) === job && account?.id === job.owner &&
+      currentReceipt(job.row, job.image, job.revision);
+  }
+  function stop(row) {
+    const job = jobs.get(row);
+    if (!job) return;
+    jobs.delete(row);
+    ready.delete(job);
+    if (job.timer !== undefined) clearTimeout(job.timer);
+    job.controller?.abort();
+  }
+  function reset() {
+    for (const row of jobs.keys()) stop(row);
+    pendingWrite = pendingRefresh = false;
+  }
+  function schedule(job, returning = false) {
+    if (document.hidden) return;
+    const retry = job.image.state === 'retry_wait' && Number.isFinite(job.image.next_retry_at) ? job.image.next_retry_at : 0;
+    const delay = Math.max(returning ? 0 : job.delay, retry - Date.now());
+    job.timer = setTimeout(() => {
+      job.timer = undefined;
+      if (!current(job)) return;
+      if (retry > Date.now()) return schedule(job, true);
+      ready.add(job);
+      drain();
+    }, Math.min(0x7fffffff, delay));
+  }
+  function watch(row, owner) {
+    stop(row);
+    const job = {row, owner, revision: sessionRevision, image: row.image, delay: 1000};
+    jobs.set(row, job);
+    schedule(job);
+  }
+  function visibilityChanged() {
+    ready.clear();
+    for (const job of jobs.values()) {
+      if (job.controller) continue;
+      if (job.timer !== undefined) clearTimeout(job.timer);
+      job.timer = undefined;
+      schedule(job, true);
     }
   }
-  if (current()) loadAccount().catch(() => {});
+  function flush(refresh = true) {
+    if (pendingWrite) {
+      pendingWrite = false;
+      savePending();
+      updateTotal();
+    }
+    if (!refresh || !pendingRefresh || document.hidden || signingOut) return false;
+    pendingRefresh = false;
+    loadAccount().catch(() => {});
+    return true;
+  }
+  function drain() {
+    while (!document.hidden && ready.size && active < limit) {
+      const job = ready.values().next().value;
+      ready.delete(job);
+      if (current(job)) check(job);
+    }
+    // Persist a burst together. Refresh lists when all rows finish, or on
+    // the next account check if other receipts are still outstanding.
+    if (!active) flush(!jobs.size);
+  }
+  async function check(job) {
+    const {row, image} = job;
+    active++;
+    job.controller = new AbortController();
+    try {
+      const updated = await api(`uploads/${image.id}`, 'GET', undefined, job.controller.signal);
+      if (!current(job)) return;
+      if (updated.id !== image.id) throw new Error('Unexpected upload record.');
+      job.delay = updated.state === 'queued' ? Math.min(8000, job.delay * 2) : 1000;
+      row.image = job.image = updated;
+      renderImage(row, false);
+      if (imageFinished(updated)) {
+        jobs.delete(row);
+        pendingWrite = pendingRefresh = true;
+      }
+    } catch (error) {
+      if (!current(job)) return;
+      row.status.textContent = `Cannot refresh processing result: ${error.message}`;
+      if ([403, 404].includes(error.status)) {
+        jobs.delete(row);
+        row.failed = true; row.progress.hidden = true;
+        offerReceptionRetry(row); updateTotal();
+      }
+    } finally {
+      active--;
+      job.controller = null;
+      if (current(job)) schedule(job);
+      drain();
+    }
+  }
+  return {watch, stop, reset, visibilityChanged, flush};
 }
 
 function resetGalleryPages() {
@@ -986,7 +1078,11 @@ async function inspectImage(id, listCurrent, row, showControls = false) {
         if (revision !== sessionRevision) return;
         for (const rows of [results, historyRows]) {
           for (let index = rows.length - 1; index >= 0; index--) {
-            if (rows[index].image?.id === id) { rows[index].deleted = true; rows.splice(index, 1); }
+            if (rows[index].image?.id === id) {
+              rows[index].deleted = true;
+              receipts.stop(rows[index]);
+              rows.splice(index, 1);
+            }
           }
         }
         document.querySelector('#upload-history').replaceChildren(...historyRows.map(row => row.item));

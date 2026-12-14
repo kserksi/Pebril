@@ -72,10 +72,14 @@ class XMLHttpRequest {
   send() { this.status = 202; this.responseText = JSON.stringify(uploadReceipt); queueMicrotask(() => this.onload()); }
 }
 const context = vm.createContext({
-  document, URL, FormData, XMLHttpRequest, setInterval() {}, setTimeout: callback => timers.push(callback), navigator: {clipboard: {async writeText(value) { clipboard = value; }}}, location: {href: 'https://example.invalid/'}, alert() {}, confirm: () => confirmed,
+  AbortController,
+  document, URL, FormData, XMLHttpRequest, setInterval() {},
+  setTimeout(callback) { timers.push(callback); return callback; },
+  clearTimeout(callback) { const index = timers.indexOf(callback); if (index >= 0) timers.splice(index, 1); },
+  navigator: {clipboard: {async writeText(value) { clipboard = value; }}}, location: {href: 'https://example.invalid/'}, alert() {}, confirm: () => confirmed,
   localStorage: {getItem() { return null; }, setItem() {}},
   fetch: async (path, options = {}) => {
-    calls.push({path, method: options.method || 'GET', csrf: options.headers?.['X-CSRF-Token']});
+    calls.push({path, method: options.method || 'GET', signal: options.signal, csrf: options.headers?.['X-CSRF-Token']});
     if (path.endsWith('/status')) return reply({native: {}});
     if (path.endsWith('/account')) return reply({initialized: true, user, csrf: 'fixture-csrf'});
     if (path.endsWith('/admin/users')) return reply({users: []});
@@ -184,9 +188,11 @@ element('#files').files = [{name: 'pending.png'}];
 await element('#upload').listeners.click();
 uploadHold = 'poll'; timers.shift()(); await flush();
 const finishPoll = resolveUpload;
+const pollSignal = calls.at(-1).signal;
 detail = image('record-1'); await inspect();
 await buttons(element('#gallery-detail'))[0].listeners.click();
 assert.equal(element('#upload-results').children.length, 0);
+assert.equal(pollSignal.aborted, true, 'Deleting a gallery item cancels its receipt request');
 finishPoll(reply(image('record-1'))); await flush(); uploadHold = '';
 await element('#copy-urls').listeners.click();
 assert.equal(clipboard, '', 'A late poll cannot make the deleted image copyable');

@@ -28,16 +28,26 @@ async function browser({saved = new Map(), user = owner(1), storageError = false
     if (!elements.has(selector)) elements.set(selector, new Element());
     return elements.get(selector);
   };
-  const state = {user, saved, sent: [], fetches: [], uploadReplies: [], clipboard: '', poll: async () => response({id: 'pending', state: 'queued'})};
+  const state = {user, saved, writes: 0, sent: [], fetches: [], uploadReplies: [], clipboard: '', poll: async () => response({id: 'pending', state: 'queued'})};
   const timers = [];
+  let now = Date.UTC(2029, 11, 31, 23, 59, 45);
+  const document = Object.assign(new Element(), {hidden: false, querySelector: select, createElement: () => new Element()});
   const context = vm.createContext({
-    document: {addEventListener() {}, querySelector: select, createElement: () => new Element()},
-    setInterval() {}, setTimeout(callback, delay) { timers.push({callback, delay}); },
+    AbortController, document,
+    Date: class extends Date { static now() { return now; } },
+    setInterval(callback) { state.heartbeat = callback; },
+    setTimeout(callback, delay) {
+      const timer = {callback, delay, at: now + delay};
+      timers.push(timer);
+      timers.sort((a, b) => a.at - b.at);
+      return timer;
+    },
+    clearTimeout(timer) { const i = timers.indexOf(timer); if (i >= 0) timers.splice(i, 1); },
     URL, location: {href: 'https://example.invalid/'}, alert() {}, confirm: () => true,
     navigator: {clipboard: {async writeText(value) { state.clipboard = value; }}},
     localStorage: {
       getItem(key) { if (storageError) throw new Error('Storage denied'); return saved.get(key); },
-      setItem(key, value) { if (storageError) throw new Error('Storage denied'); saved.set(key, value); }
+      setItem(key, value) { if (storageError) throw new Error('Storage denied'); state.writes++; saved.set(key, value); }
     },
     FormData: class { append(key, value) { if (key === 'file') this.file = value; } },
     XMLHttpRequest: class {
@@ -77,18 +87,25 @@ async function browser({saved = new Map(), user = owner(1), storageError = false
       state.uploadReplies.push(...replies); select('#files').files = files;
       const pending = select('#upload').listeners.click(); await settle(); return {pending};
     },
-    async tick() {
+    async tick(expected = 1000) {
       const timer = timers.shift(); assert(timer, 'Expected a scheduled wait');
-      assert.equal(timer.delay, 1000); timer.callback(); await settle();
+      assert.equal(timer.delay, expected);
+      now = timer.at;
+      timer.callback(); await settle();
     },
     async advance(seconds) {
-      for (let i = 0; i < seconds; i++) {
-        for (const timer of timers.splice(0)) {
-          assert.equal(timer.delay, 1000);
-          timer.callback();
-        }
+      const until = now + seconds * 1000;
+      while (timers.length && timers[0].at <= until) {
+        now = timers[0].at;
+        while (timers[0]?.at === now) timers.shift().callback();
         await settle();
       }
+      now = until;
+    },
+    async hidden(hidden) {
+      document.hidden = hidden;
+      document.listeners.visibilitychange();
+      await settle();
     },
     async account(user) { state.user = user; await context.loadAccount(); await settle(); },
     records(id = state.user?.id) { return JSON.parse(saved.get(storageKey(id)) || '[]'); }
@@ -260,7 +277,7 @@ const liveRow = live.select('#upload-history').children[0];
 for (const state of ['receiving', 'received', 'queued', 'processing', 'retry_wait']) {
   const extra = state === 'retry_wait' ? {temporary: true, url: '/image/known', next_retry_at: 1893456000000} : {};
   live.state.poll = async () => response({id: 'known', state, ...extra});
-  await live.tick();
+  await live.tick(state === 'processing' ? 2000 : 1000);
   assert.equal(live.timers.length, 1);
   assert.equal(liveRow.children[2].hidden, false);
   assert.notEqual(liveRow.children[2].value, 100);
@@ -268,11 +285,88 @@ for (const state of ['receiving', 'received', 'queued', 'processing', 'retry_wai
 }
 assert.match(liveRow.children[1].textContent, /2030/);
 live.state.poll = async () => response({id: 'known', state: 'completed'});
-await live.tick();
+await live.hidden(true);
+await live.advance(6);
+await live.hidden(false);
+await live.advance(2);
+assert.equal(requests(live).length, 5, 'Restoring visibility must respect the server retry time');
+await live.advance(1);
+assert.equal(requests(live).length, 6);
 assert.equal(live.timers.length, 0);
 assert.equal(liveRow.children[2].hidden, true);
 await live.select('#copy-urls').listeners.click();
 assert.equal(live.state.clipboard, '', 'An incomplete response cannot reuse a previous temporary URL');
+
+// Queue delay grows only while queued. Hidden tabs pause, then catch up without duplicating requests.
+const queued = await browser();
+await queued.upload([file('pending.png')], [{status: 202, body: {id: 'pending', state: 'queued'}}]);
+for (const delay of [1000, 2000, 4000, 8000, 8000]) await queued.tick(delay);
+assert.equal(queued.state.writes, 2, 'Save the selection and assigned ID, never unchanged receipts');
+await queued.hidden(true);
+assert.equal(queued.timers.length, 0);
+await queued.advance(15);
+assert.equal(requests(queued).length, 5);
+queued.state.poll = async () => response({id: 'pending', state: 'processing'});
+await queued.hidden(false);
+await queued.tick(0);
+queued.state.poll = async () => response(completed('pending').body);
+await queued.tick();
+assert.equal(queued.timers.length, 0);
+assert.equal(queued.state.writes, 3);
+assert.deepEqual(queued.records(), []);
+
+// Burst completions must not start one lookup per row in parallel or rewrite history for every reply.
+for (const count of [1, 10, 100]) {
+  const batch = await browser();
+  const ids = Array.from({length: count}, (_, i) => 'item-' + i);
+  await batch.upload(ids.map(id => file(id + '.png')), ids.map(id => ({status: 202, body: {id, state: 'queued'}})));
+  assert.deepEqual(batch.records().map(item => item.id), ids, 'Every accepted ID survives interruption');
+  assert.equal(batch.state.writes, count + 1);
+  const restored = await browser({saved: batch.state.saved});
+  let active = 0, peak = 0;
+  restored.state.poll = async path => {
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    return response(completed(path.split('/').at(-1)).body);
+  };
+  restored.state.fetches.length = 0;
+  await restored.advance(1);
+  assert.equal(requests(restored).length, count);
+  assert.equal(peak, Math.min(6, count));
+  assert.equal(restored.state.writes, 1);
+  assert.equal(restored.state.fetches.filter(call => call.path.endsWith('/account')).length, 1);
+  assert.equal(restored.state.fetches.filter(call => call.path.includes('/images?')).length, 1);
+  assert.equal(restored.timers.length, 0);
+  assert.deepEqual(restored.records(), []);
+  await restored.select('#copy-urls').listeners.click();
+  assert.equal(restored.state.clipboard, ids.map(id => 'https://example.invalid/image/' + id).join('\n'));
+}
+
+// Staggered replies share the account check even if one ticket remains pending.
+const staggered = await browser();
+await staggered.upload([file('a'), file('b'), file('c')], ['a', 'b', 'c'].map(id => ({status: 202, body: {id, state: 'queued'}})));
+staggered.state.fetches.length = 0;
+staggered.state.poll = async path => response(completed(path.split('/').at(-1)).body);
+await staggered.tick();
+await staggered.tick();
+assert.deepEqual(staggered.records().map(item => item.id), ['c']);
+const accountCalls = app => app.state.fetches.filter(call => call.path.endsWith('/account')).length;
+assert.equal(accountCalls(staggered), 0);
+staggered.state.heartbeat(); await settle();
+assert.equal(accountCalls(staggered), 1);
+assert.equal(staggered.state.fetches.filter(call => call.path.includes('/images?')).length, 1);
+let finishHidden;
+staggered.state.poll = () => new Promise(resolve => { finishHidden = resolve; });
+await staggered.tick();
+await staggered.hidden(true);
+finishHidden(response(completed('c').body)); await settle();
+assert.deepEqual(staggered.records(), [], 'Already received successes remain durable in the background');
+assert.equal(accountCalls(staggered), 1);
+await staggered.hidden(false);
+assert.equal(accountCalls(staggered), 2);
+assert.equal(staggered.state.fetches.filter(call => call.path.includes('/images?')).length, 2);
+assert.equal(staggered.timers.length, 0);
 
 // A retry can race cancellation. A detached control cannot resubmit after the row has changed.
 const retrying = await browser({saved: savedUpload()});
@@ -303,6 +397,7 @@ for (const control of ['#clear-upload-history', '#logout']) {
   late.state.poll = () => new Promise(resolve => { finish = resolve; });
   await late.tick();
   await late.select(control).listeners.click();
+  assert.equal(requests(late)[0].options.signal.aborted, true);
   finish(response({id: 'known', state: 'processing', temporary: true, url: '/image/known'}));
   await settle();
   await late.advance(6);
@@ -381,7 +476,7 @@ tabB.state.poll = async () => response({id: 'tab-b', state: 'queued'});
 await tabB.tick();
 assert.equal(tabB.records().length, 3, 'Polling must preserve entries added by another tab');
 tabB.state.poll = async () => response({id: 'tab-b', state: 'completed', url: '/image/tab-b'});
-await tabB.tick();
+await tabB.tick(2000);
 assert.deepEqual(tabB.records().map(item => item.key), [firstKey, tabA.records().find(item => item.name === 'extra.png').key]);
 await tabA.upload([file('after-success.png')], [{network: true}]);
 assert.equal(tabA.records().length, 3, 'Other-tab success removes only its own same-name record');
@@ -408,8 +503,7 @@ let resumedPolls = 0;
 logoutFailure.state.poll = async () => { resumedPolls++; return response({id: 'pending-logout', state: 'completed', url: '/image/pending-logout'}); };
 await logoutFailure.select('#logout').listeners.click();
 assert.equal(logoutFailure.select('#account-form').hidden, true);
-await logoutFailure.tick();
-assert.equal(resumedPolls, 0, 'The timer from the previous revision cannot issue a stale request');
+assert.equal(logoutFailure.timers.length, 1, 'The prior revision timer was discarded before resuming');
 await logoutFailure.tick();
 assert.equal(resumedPolls, 1);
 assert.equal(logoutFailure.select('#upload-results').children[0].children[2].value, 100);
