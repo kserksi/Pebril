@@ -66,6 +66,7 @@ func (s *Service) removeTaskScratch(id string) error {
 func (s *Service) DeleteAccount(actor, target int64) error {
 	s.queue.mu.Lock()
 	s.objects.Lock()
+	s.references.Lock()
 	s.lifecycle.Lock()
 	ids, err := s.DB.BeginAccountDeletion(actor, target, time.Now())
 	var stopped []stoppedTask
@@ -73,6 +74,7 @@ func (s *Service) DeleteAccount(actor, target int64) error {
 		stopped = s.cancelTasksLocked(ids)
 	}
 	s.lifecycle.Unlock()
+	s.references.Unlock()
 	s.objects.Unlock()
 	s.queue.mu.Unlock()
 	if err != nil {
@@ -133,7 +135,9 @@ func (s *Service) cleanExpiredAccount(user int64) error {
 		}
 	}
 	s.objects.Lock()
+	s.references.Lock()
 	err = s.DB.DropExpiredAccountImages(user)
+	s.references.Unlock()
 	s.objects.Unlock()
 	if err != nil {
 		return err
@@ -178,8 +182,8 @@ func (s *Service) OpenExport(ctx context.Context, grant store.ExportSession, att
 	if !validID(id) {
 		return store.ImageFile{}, nil, os.ErrNotExist
 	}
-	s.objects.Lock()
-	defer s.objects.Unlock()
+	s.references.RLock()
+	defer s.references.RUnlock()
 	now := time.Now()
 	reference, err := s.DB.ExportFile(ctx, grant, attempt, id, now)
 	if err != nil {

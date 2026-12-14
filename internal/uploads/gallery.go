@@ -16,6 +16,7 @@ func (s *Service) Delete(id string, user int64, admin bool) error {
 	// Match scheduling's queue/lifecycle order and publication's objects/lifecycle order.
 	s.queue.mu.Lock()
 	s.objects.Lock()
+	s.references.Lock()
 	s.lifecycle.Lock()
 	hashes, err := s.DB.DeleteImage(id, user, admin)
 	var stopped []stoppedTask
@@ -23,6 +24,7 @@ func (s *Service) Delete(id string, user int64, admin bool) error {
 		stopped = s.cancelTasksLocked([]string{id})
 	}
 	s.lifecycle.Unlock()
+	s.references.Unlock()
 	s.objects.Unlock()
 	s.queue.mu.Unlock()
 	if err != nil {
@@ -41,8 +43,8 @@ func (s *Service) OpenOriginal(ctx context.Context, id string, user int64, admin
 	if !validID(id) {
 		return store.Image{}, store.ImageFile{}, nil, os.ErrNotExist
 	}
-	s.objects.Lock()
-	defer s.objects.Unlock()
+	s.references.RLock()
+	defer s.references.RUnlock()
 	image, err := s.DB.GalleryImage(id, user, admin)
 	if err != nil {
 		return image, store.ImageFile{}, nil, err

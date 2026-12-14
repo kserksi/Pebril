@@ -170,13 +170,16 @@ func (s *Service) runConversion(ctx context.Context, cancel context.CancelFunc, 
 	if err != nil {
 		s.objects.Lock()
 		defer s.objects.Unlock()
+		s.references.Lock()
 		s.lifecycle.Lock()
 		if ctx.Err() != nil {
 			s.lifecycle.Unlock()
+			s.references.Unlock()
 			return
 		}
 		failure := s.DB.ConversionFailed(image, "Image conversion failed")
 		s.lifecycle.Unlock()
+		s.references.Unlock()
 		if failure != nil {
 			slog.Error("Cannot persist conversion failure", "image", image.ID)
 			return
@@ -331,13 +334,16 @@ func (s *Service) convertImage(ctx context.Context, image store.Image) error {
 	image.Width = out.Width
 	image.Height = out.Height
 	image.Frames = out.Frames
+	s.references.Lock()
 	s.lifecycle.Lock()
 	if ctx.Err() != nil {
 		s.lifecycle.Unlock()
+		s.references.Unlock()
 		return ctx.Err()
 	}
 	err = s.DB.FinishConversion(image, files)
 	s.lifecycle.Unlock()
+	s.references.Unlock()
 	if err != nil {
 		return err
 	}
@@ -391,8 +397,8 @@ func (s *Service) Retry(id string, user int64) error {
 }
 
 func (s *Service) OpenPublic(ctx context.Context, id string, cover bool) (store.Image, store.ImageFile, objectstore.File, error) {
-	s.objects.Lock()
-	defer s.objects.Unlock()
+	s.references.RLock()
+	defer s.references.RUnlock()
 	image, reference, err := s.PublicFile(id, cover)
 	if err != nil {
 		return image, reference, nil, err

@@ -3,7 +3,9 @@ package uploads
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
@@ -12,11 +14,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/kserksi/Pebril/internal/config"
 	"github.com/kserksi/Pebril/internal/nativeprobe"
+	"github.com/kserksi/Pebril/internal/objectstore"
 	"github.com/kserksi/Pebril/internal/store"
 	"github.com/kserksi/Pebril/internal/testutil"
 )
@@ -52,10 +57,12 @@ func TestNativeStoragePipeline(t *testing.T) {
 				}
 				d.NativeDir = filepath.Join(output, "bin")
 				storage := config.Storage{Backend: "local"}
+				var pauses chan readbackPause
 				if backend == "s3" {
 					_, server := testutil.NewS3(t)
 					previous := http.DefaultTransport
-					http.DefaultTransport = server.Client().Transport
+					pauses = make(chan readbackPause, 1)
+					http.DefaultTransport = readbackTransport{server.Client().Transport, pauses}
 					t.Cleanup(func() { http.DefaultTransport = previous })
 					storage = config.Storage{Backend: "s3", S3: &config.S3{Endpoint: server.URL, Bucket: "images", Region: "test-region", AccessKeyID: "test-access", SecretAccessKey: "test-secret", Addressing: "path", Prefix: "pipeline/"}}
 				}
@@ -149,6 +156,9 @@ func TestNativeStoragePipeline(t *testing.T) {
 						}
 					}
 					if fixture.name == "svg" {
+						if pauses != nil {
+							checkPublicationIsolation(t, service, user, record, fixture.data, ids[0], pauses)
+						}
 						continue
 					}
 					_, _, original, e := service.OpenOriginal(context.Background(), record.ID, user, false)
@@ -177,5 +187,121 @@ func TestNativeStoragePipeline(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Pause one readback outside the storage double's own request mutex, so it
+// can still serve unrelated objects.
+type readbackPause struct{ started, release chan struct{} }
+type readbackTransport struct {
+	http.RoundTripper
+	pauses <-chan readbackPause
+}
+
+func (transport readbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/objects/") && req.Header.Get("Range") == "" {
+		select {
+		case pause := <-transport.pauses:
+			close(pause.started)
+			select {
+			case <-pause.release:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+		default:
+		}
+	}
+	return transport.RoundTripper.RoundTrip(req)
+}
+
+func checkPublicationIsolation(t *testing.T, s *Service, user int64, image store.Image, svg []byte, other string, pauses chan<- readbackPause) {
+	t.Helper()
+	ctx := t.Context()
+	duplicate := func() (store.Image, <-chan struct{}) {
+		record, done, err := s.Receive(user, func(int64) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(svg)), nil
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return record, done
+	}
+	read := func(_ store.Image, ref store.ImageFile, file objectstore.File, err error) error {
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		body, err := io.ReadAll(file)
+		if err != nil {
+			return err
+		}
+		if fmt.Sprintf("%x", sha256.Sum256(body)) != ref.Hash {
+			return fmt.Errorf("wrong bytes for %s", ref.Role)
+		}
+		return nil
+	}
+	pause := readbackPause{make(chan struct{}), make(chan struct{})}
+	release := sync.OnceFunc(func() { close(pause.release) })
+	defer release()
+	pauses <- pause
+	first, firstDone := duplicate()
+	select {
+	case <-pause.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("duplicate did not reach readback")
+	}
+	second, secondDone := duplicate()
+	same, independent, deleted := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+	go func() { same <- read(s.OpenPublic(ctx, image.ID, false)) }()
+	go func() {
+		if err := read(s.OpenPublic(ctx, other, false)); err != nil {
+			independent <- err
+			return
+		}
+		independent <- read(s.OpenOriginal(ctx, other, user, false))
+	}()
+	go func() { deleted <- s.Delete(first.ID, user, false) }()
+	select {
+	case err := <-independent:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("unrelated reads blocked on publication")
+	}
+	select {
+	case err := <-same:
+		t.Fatal("same hash opened before verification", err)
+	case <-firstDone:
+		t.Fatal("publication committed before readback")
+	case <-secondDone:
+		t.Fatal("second publication bypassed verification")
+	default:
+	}
+	release()
+	for _, result := range []<-chan error{same, deleted} {
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("publication, reader or deletion stuck after readback")
+		}
+	}
+	select {
+	case <-secondDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second publication stuck after readback")
+	}
+	saved, err := s.DB.Image(second.ID)
+	if err != nil || saved.State != "completed" || saved.Hash != image.Hash {
+		t.Fatalf("duplicate not committed: %s %v", saved.State, err)
+	}
+	if err = s.Delete(second.ID, user, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = read(s.OpenPublic(ctx, image.ID, false)); err != nil {
+		t.Fatal("deleting duplicates lost referenced object", err)
 	}
 }

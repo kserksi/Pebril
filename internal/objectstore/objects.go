@@ -34,21 +34,55 @@ type Keys interface {
 	ResolveObjectKey(string) (int64, error)
 	RetireObjectKey(string, int64) (bool, error)
 }
-type retiredObject struct {
-	hash       string
-	generation int64
+
+type generationReaders struct {
+	count   int
+	pending bool
 }
+
+type objectLock struct {
+	mu      sync.Mutex
+	users   int                          // holders and waiters, protected by Objects.mu
+	readers map[int64]*generationReaders // protected by this hash's mu
+}
+
 type Objects struct {
 	keys      Keys
 	mu        sync.Mutex
-	readers   map[string]int
-	pending   map[string]retiredObject
+	locks     map[string]*objectLock
 	directory string
 	remote    *remote
 }
 
+// Coordinate generations of the same hash without holding the registry mutex
+// across a database call, a transfer, or a wait for another operation.
+func (o *Objects) lockObject(hash string) *objectLock {
+	o.mu.Lock()
+	lock := o.locks[hash]
+	if lock == nil {
+		lock = &objectLock{readers: make(map[int64]*generationReaders)}
+		o.locks[hash] = lock
+	}
+	lock.users++
+	o.mu.Unlock()
+	lock.mu.Lock()
+	return lock
+}
+
+func (o *Objects) unlockObject(hash string, lock *objectLock) {
+	o.mu.Lock()
+	lock.users--
+	// An open file keeps its generation pinned between Open and Close, even
+	// when nobody is currently acquiring or retiring this hash.
+	if lock.users == 0 && len(lock.readers) == 0 {
+		delete(o.locks, hash)
+	}
+	lock.mu.Unlock()
+	o.mu.Unlock()
+}
+
 func New(ctx context.Context, directory string, configuration config.Storage, namespace string, keys Keys) (*Objects, error) {
-	objects := &Objects{directory: directory, keys: keys, readers: map[string]int{}, pending: map[string]retiredObject{}}
+	objects := &Objects{directory: directory, keys: keys, locks: make(map[string]*objectLock)}
 	if keys != nil {
 		if err := keys.BindStorage(configuration.Backend); err != nil {
 			return nil, err
@@ -105,8 +139,8 @@ func (o *Objects) Publish(ctx context.Context, path string) (string, int64, erro
 		return "", 0, err
 	}
 	if o.remote != nil {
-		o.mu.Lock()
-		defer o.mu.Unlock()
+		lock := o.lockObject(hash)
+		defer o.unlockObject(hash, lock)
 		generation, e := o.keys.AcquireObjectKey(hash)
 		if e != nil {
 			return "", 0, ErrUnavailable
@@ -160,8 +194,8 @@ func (o *Objects) Open(ctx context.Context, hash string, size int64) (File, erro
 		return nil, os.ErrNotExist
 	}
 	if o.remote != nil {
-		o.mu.Lock()
-		defer o.mu.Unlock()
+		lock := o.lockObject(hash)
+		defer o.unlockObject(hash, lock)
 		generation, err := o.keys.ResolveObjectKey(hash)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, os.ErrNotExist
@@ -173,17 +207,20 @@ func (o *Objects) Open(ctx context.Context, hash string, size int64) (File, erro
 		if err != nil {
 			return nil, err
 		}
-		key := objectKey(hash, generation)
-		o.readers[key]++
+		readers := lock.readers[generation]
+		if readers == nil {
+			readers = &generationReaders{}
+			lock.readers[generation] = readers
+		}
+		readers.count++
 		return &heldFile{File: file, release: func() error {
-			o.mu.Lock()
-			defer o.mu.Unlock()
-			o.readers[key]--
-			if o.readers[key] == 0 {
-				delete(o.readers, key)
-				if pending, ok := o.pending[key]; ok {
-					delete(o.pending, key)
-					return o.remote.remove(ctx, pending.hash, pending.generation)
+			locked := o.lockObject(hash)
+			defer o.unlockObject(hash, locked)
+			readers.count--
+			if readers.count == 0 {
+				delete(locked.readers, generation)
+				if readers.pending {
+					return o.remote.remove(ctx, hash, generation)
 				}
 			}
 			return nil
@@ -234,15 +271,15 @@ func (o *Objects) Remove(ctx context.Context, hash string) error {
 		return ErrIntegrity
 	}
 	if o.remote != nil {
-		o.mu.Lock()
-		defer o.mu.Unlock()
+		lock := o.lockObject(hash)
+		defer o.unlockObject(hash, lock)
 		generation, err := o.keys.ResolveObjectKey(hash)
 		if errors.Is(err, sql.ErrNoRows) {
 			generation = 0
 		} else if err != nil {
 			return ErrUnavailable
 		}
-		return o.retire(ctx, hash, generation, true)
+		return o.retire(ctx, lock, hash, generation, true)
 	}
 	err := os.Remove(filepath.Join(o.directory, hash))
 	if errors.Is(err, os.ErrNotExist) {
@@ -260,17 +297,17 @@ func (o *Objects) CollectGeneration(ctx context.Context, hash string, generation
 	if o.remote == nil {
 		return o.Remove(ctx, hash)
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.retire(ctx, hash, generation, false)
+	lock := o.lockObject(hash)
+	defer o.unlockObject(hash, lock)
+	return o.retire(ctx, lock, hash, generation, false)
 }
 
 func (o *Objects) Reconcile(ctx context.Context, referenced func(string) bool) error {
 	if o.remote != nil {
 		return o.remote.reconcile(ctx, func(hash string, generation int64) error {
-			o.mu.Lock()
-			defer o.mu.Unlock()
-			return o.retire(ctx, hash, generation, true)
+			lock := o.lockObject(hash)
+			defer o.unlockObject(hash, lock)
+			return o.retire(ctx, lock, hash, generation, true)
 		})
 	}
 	entries, err := os.ReadDir(o.directory)
@@ -329,7 +366,7 @@ func splitObjectKey(key string) (string, int64, bool) {
 	generation, err := strconv.ParseInt(key[65:], 10, 64)
 	return key[:64], generation, err == nil && generation > 0 && strconv.FormatInt(generation, 10) == key[65:]
 }
-func (o *Objects) retire(ctx context.Context, hash string, generation int64, deferForReaders bool) error {
+func (o *Objects) retire(ctx context.Context, lock *objectLock, hash string, generation int64, deferForReaders bool) error {
 	retired, err := o.keys.RetireObjectKey(hash, generation)
 	if err != nil {
 		return ErrUnavailable
@@ -337,12 +374,11 @@ func (o *Objects) retire(ctx context.Context, hash string, generation int64, def
 	if !retired {
 		return nil
 	}
-	key := objectKey(hash, generation)
-	if o.readers[key] > 0 {
+	if readers := lock.readers[generation]; readers != nil {
 		if !deferForReaders {
 			return ErrReadersActive
 		}
-		o.pending[key] = retiredObject{hash, generation}
+		readers.pending = true
 		return nil
 	}
 	return o.remote.remove(ctx, hash, generation)

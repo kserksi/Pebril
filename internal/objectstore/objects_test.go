@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/kserksi/Pebril/internal/config"
 	"github.com/kserksi/Pebril/internal/store"
@@ -37,7 +39,7 @@ func remoteFixture(t *testing.T) (*Objects, *testutil.S3Fixture, *httptest.Serve
 	if err := remote.claim(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
-	return &Objects{remote: remote, keys: database, readers: map[string]int{}, pending: map[string]retiredObject{}}, fixture, server
+	return &Objects{remote: remote, keys: database, locks: make(map[string]*objectLock)}, fixture, server
 }
 func TestRemotePublicationStreamingAndOwnership(t *testing.T) {
 	objects, fixture, _ := remoteFixture(t)
@@ -259,6 +261,11 @@ func TestOpenedRemoteReaderSurvivesDeletionAndRepublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reader.Close()
+	second, err := objects.Open(ctx, hash, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
 	if err = objects.Remove(ctx, hash); err != nil {
 		t.Fatal(err)
 	}
@@ -282,6 +289,30 @@ func TestOpenedRemoteReaderSurvivesDeletionAndRepublication(t *testing.T) {
 	}
 	if err = reader.Close(); err != nil {
 		t.Fatal(err)
+	}
+	// The newly published generation may have readers while the last reader
+	// of the retired generation leaves.
+	current, err := objects.Open(ctx, hash, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Close()
+	got, err = io.ReadAll(second)
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatal("First close lost another reader's generation", err)
+	}
+	if err = second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err = io.ReadAll(current)
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatal("Retirement affected a new reader", err)
+	}
+	if err = current.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(objects.locks) != 0 {
+		t.Fatal("Hash registry retained idle locks")
 	}
 	fixture.Mu.Lock()
 	_, oldExists := fixture.Objects[oldKey]
@@ -436,5 +467,60 @@ func TestTrackedRemoteCleanupRetriesExactGeneration(t *testing.T) {
 	fixture.Mu.Unlock()
 	if oldExists || !newExists {
 		t.Fatal("Cleanup did not remove only the retired generation")
+	}
+}
+
+type interruptedReadback struct{ http.RoundTripper }
+
+func (transport interruptedReadback) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := transport.RoundTripper.RoundTrip(req)
+	if err == nil && req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/objects/") {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{
+			io.MultiReader(io.LimitReader(resp.Body, 1), iotest.ErrReader(io.ErrUnexpectedEOF)), resp.Body,
+		}
+	}
+	return resp, err
+}
+
+func TestInterruptedReadbackRetiresOnlyFailedGeneration(t *testing.T) {
+	objects, fixture, server := remoteFixture(t)
+	path := filepath.Join(t.TempDir(), "input")
+	if err := os.WriteFile(path, []byte("unverified remote image"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	original := objects.remote
+	objects.remote = newRemote(original.configuration, original.namespace, &http.Client{Transport: interruptedReadback{server.Client().Transport}})
+	hash, size, err := objects.Publish(t.Context(), path)
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatal("Interrupted verification accepted", err)
+	}
+	objects.remote = original
+	if _, err = objects.Open(t.Context(), hash, size); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("Failed generation remained readable", err)
+	}
+	oldKey := original.key(objectKey(hash, 1))
+	fixture.Mu.Lock()
+	_, abandoned := fixture.Objects[oldKey]
+	fixture.Mu.Unlock()
+	if !abandoned {
+		t.Fatal("Fixture did not interrupt verification after PUT")
+	}
+	if _, _, err = objects.Publish(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	addReference(t, objects, hash, 1)
+	current := physicalKey(t, objects, hash)
+	if err = objects.Reconcile(t.Context(), objects.keys.(*store.Store).ObjectReferenced); err != nil {
+		t.Fatal(err)
+	}
+	fixture.Mu.Lock()
+	_, oldExists := fixture.Objects[oldKey]
+	_, newExists := fixture.Objects[current]
+	fixture.Mu.Unlock()
+	if oldExists || !newExists || current == oldKey || len(objects.locks) != 0 {
+		t.Fatal("Failed generation not recovered independently")
 	}
 }

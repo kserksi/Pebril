@@ -51,7 +51,11 @@ type Service struct {
 	cancel     context.CancelFunc
 	workers    sync.WaitGroup
 	semaphore  chan struct{}
+	// When combined, acquire queue.mu, objects, references, then lifecycle.
+	// Writers serialize publication through commit and cleanup. Readers only
+	// need to protect the interval from authorization to pinning the bytes.
 	objects    sync.Mutex
+	references sync.RWMutex
 	lifecycle  sync.Mutex
 	closing    bool
 	uploads    map[string]*uploadJob
@@ -419,7 +423,10 @@ func (s *Service) validate(ctx context.Context, id string) error {
 	if result.Format == "svg" {
 		image.State = "completed"
 	}
-	if err = s.DB.SaveUpload(image); err != nil {
+	s.references.Lock()
+	err = s.DB.SaveUpload(image)
+	s.references.Unlock()
+	if err != nil {
 		s.collectObject(digest)
 		return err
 	}

@@ -65,10 +65,10 @@ func (s *Service) PrivateFile(id, role string) (store.Image, store.ImageFile, er
 
 // OpenPrivate opens the stored bytes of one authorized private-page content
 // role. Authorization is a caller responsibility; this method only resolves the
-// record, role and bytes under the same object lock as public delivery.
+// record, role and bytes under the same reference lock as public delivery.
 func (s *Service) OpenPrivate(ctx context.Context, id, role string) (store.Image, store.ImageFile, objectstore.File, error) {
-	s.objects.Lock()
-	defer s.objects.Unlock()
+	s.references.RLock()
+	defer s.references.RUnlock()
 	image, reference, err := s.PrivateFile(id, role)
 	if err != nil {
 		return image, reference, nil, err
