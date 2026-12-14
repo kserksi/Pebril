@@ -163,10 +163,10 @@ func (s *Store) mysqlSchema(existingOnly, recovery bool) error {
 	}
 	if tables != 0 {
 		var version int
-		if err := s.DB.QueryRow("SELECT COALESCE(MAX(version),0) FROM schema_migrations").Scan(&version); err != nil || version < 4 || version > 7 {
+		if err := s.DB.QueryRow("SELECT COALESCE(MAX(version),0) FROM schema_migrations").Scan(&version); err != nil || version < 4 || version > currentSchema {
 			return errors.New("Unsupported, unrelated or incomplete MySQL schema; restore a matching backup or recreate the owned empty target")
 		}
-		if version == 7 && tables != 18 || version == 6 && (tables < 11 || tables > 18) || version == 5 && tables != 8 || version == 4 && tables != 7 {
+		if version >= 7 && tables != 18 || version == 6 && (tables < 11 || tables > 18) || version == 5 && tables != 8 || version == 4 && tables != 7 {
 			return errors.New("MySQL schema table inventory does not match the supported version")
 		}
 		for _, query := range []string{
@@ -245,8 +245,21 @@ func (s *Store) mysqlSchema(existingOnly, recovery bool) error {
 			if _, err := s.DB.Exec("INSERT INTO schema_migrations VALUES(7,?)", time.Now().UTC().UnixMilli()); err != nil {
 				return errors.New("Account lifecycle schema version update failed")
 			}
-		} else if version == 7 {
-			return s.verifyMySQLSchema7()
+			version = 7
+		} else if version >= 7 {
+			if err := s.verifyMySQLSchema7(); err != nil {
+				return err
+			}
+		}
+		if version == 7 && !recovery {
+			if err := s.mysqlImagesHash(true); err != nil {
+				return err
+			}
+			if _, err := s.DB.Exec("INSERT INTO schema_migrations VALUES(8,?)", time.Now().UTC().UnixMilli()); err != nil {
+				return errors.New("Image hash schema version update failed; retry on the same owned database")
+			}
+		} else if version >= 8 {
+			return s.mysqlImagesHash(false)
 		}
 		return nil
 	}
@@ -271,6 +284,9 @@ func (s *Store) mysqlSchema(existingOnly, recovery bool) error {
 			return errors.New("MySQL schema initialization interrupted; restore or recreate the owned target before retrying")
 		}
 	}
+	if err := s.mysqlImagesHash(true); err != nil {
+		return err
+	}
 	namespace, err := identity()
 	if err != nil {
 		return err
@@ -283,7 +299,7 @@ func (s *Store) mysqlSchema(existingOnly, recovery bool) error {
 	if _, err = tx.Exec("INSERT INTO deployment(id,namespace) VALUES(1,?)", namespace); err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT INTO schema_migrations VALUES(7,?)", time.Now().UTC().UnixMilli()); err != nil {
+	if _, err = tx.Exec("INSERT INTO schema_migrations VALUES(8,?)", time.Now().UTC().UnixMilli()); err != nil {
 		return err
 	}
 	return tx.Commit()

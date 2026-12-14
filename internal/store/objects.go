@@ -12,10 +12,10 @@ func objectRow(tx *sql.Tx, hash string) (int64, sql.NullInt64, error) {
 	err := tx.QueryRow("SELECT generation,active_generation FROM object_keys WHERE hash=?", hash).Scan(&generation, &active)
 	return generation, active, err
 }
-func objectReferences(tx *sql.Tx, hash string) (bool, error) {
-	var count int
-	err := tx.QueryRow("SELECT (SELECT COUNT(*) FROM images WHERE hash=?)+(SELECT COUNT(*) FROM image_files WHERE hash=?)", hash, hash).Scan(&count)
-	return count > 0, err
+func objectReferences(db rowQuerier, hash string) (bool, error) {
+	var referenced bool
+	err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM images WHERE hash=?) OR EXISTS(SELECT 1 FROM image_files WHERE hash=?)", hash, hash).Scan(&referenced)
+	return referenced, err
 }
 func (s *Store) AcquireObjectKey(hash string) (int64, error) {
 	tx, err := s.DB.Begin()
@@ -165,7 +165,5 @@ func (s *Store) CanInitializeObjectNamespace() (bool, error) {
 }
 
 func (s *Store) HasObjectReferences(hash string) (bool, error) {
-	var count int
-	err := s.DB.QueryRow("SELECT (SELECT COUNT(*) FROM images WHERE hash=?)+(SELECT COUNT(*) FROM image_files WHERE hash=?)", hash, hash).Scan(&count)
-	return count > 0, err
+	return objectReferences(s.DB, hash)
 }

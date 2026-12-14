@@ -100,8 +100,8 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return fail(err)
 	}
-	if version > 7 {
-		return fail(fmt.Errorf("Database schema version %d exceeds supported version 7", version))
+	if version > currentSchema {
+		return fail(fmt.Errorf("Database schema version %d exceeds supported version %d", version, currentSchema))
 	}
 	if version == 0 {
 		_, err = tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(1,?)`, time.Now().UTC().UnixMilli())
@@ -182,6 +182,19 @@ INSERT INTO schema_migrations(version,applied_at) VALUES(6,?)`, time.Now().UTC()
 			}
 		}
 		if _, err = tx.Exec("INSERT INTO schema_migrations(version,applied_at) VALUES(7,?)", time.Now().UTC().UnixMilli()); err != nil {
+			return fail(err)
+		}
+	}
+	if version < 8 {
+		if _, err = tx.Exec(createImagesHash); err != nil {
+			return fail(err)
+		}
+	}
+	if err = verifySQLiteImagesHash(tx); err != nil {
+		return fail(err)
+	}
+	if version < 8 {
+		if _, err = tx.Exec("INSERT INTO schema_migrations(version,applied_at) VALUES(8,?)", time.Now().UTC().UnixMilli()); err != nil {
 			return fail(err)
 		}
 	}

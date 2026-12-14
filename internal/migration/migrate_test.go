@@ -89,6 +89,11 @@ func sourceFixture(t *testing.T, version int) (config.Deployment, [][][]any) {
 	if _, err = database.DB.Exec("INSERT INTO upload_tokens(user_id,hash) VALUES(1,'token-hash')"); err != nil {
 		t.Fatal(err)
 	}
+	if version < 8 {
+		if _, err = database.DB.Exec("DROP INDEX images_hash; DELETE FROM schema_migrations WHERE version=8"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if version < 7 {
 		if _, err = database.DB.Exec("DROP TABLE export_attempts; DROP TABLE export_sessions; DROP TABLE expired_objects; DROP TABLE account_deletions; DROP TABLE email_challenges; DROP TABLE email_rate_limits; DROP TABLE account_emails; DELETE FROM schema_migrations WHERE version=7"); err != nil {
 			t.Fatal(err)
@@ -134,7 +139,7 @@ func s3Target(t *testing.T) (config.Deployment, config.Storage, *testutil.S3Fixt
 	return d, config.Storage{Backend: "s3", S3: &config.S3{Endpoint: server.URL, Bucket: "images", Region: "test-region", AccessKeyID: "test-access", SecretAccessKey: "test-secret", Addressing: "path", Prefix: "migration/"}}, fixture
 }
 func TestOfflineMigrationPreservesSourceRecordsAndReruns(t *testing.T) {
-	for _, version := range []int{3, 4, 5} {
+	for _, version := range []int{3, 4, 5, 6, 7, 8} {
 		t.Run(fmt.Sprintf("schema%d", version), func(t *testing.T) {
 			source, expected := sourceFixture(t, version)
 			target, storage, _ := s3Target(t)
@@ -158,7 +163,7 @@ func TestOfflineMigrationPreservesSourceRecordsAndReruns(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			actual, err := readTables(database.DB, 6)
+			actual, err := readTables(database.DB, 8)
 			if err != nil || digest(expected) != digest(actual) {
 				t.Fatal("Record identities, credentials, snapshots or charges changed", err)
 			}

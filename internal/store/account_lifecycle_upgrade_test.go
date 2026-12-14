@@ -50,9 +50,15 @@ func TestAccountLifecycleSchemaUpgrade(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			priorVersion := "DELETE FROM schema_migrations WHERE version=7"
+			drop := "DROP INDEX images_hash"
+			priorVersion := "DELETE FROM schema_migrations WHERE version>=7"
 			if backend == "mysql" {
-				priorVersion = "UPDATE schema_migrations SET version=6 WHERE version=7"
+				drop += " ON images"
+				priorVersion = "UPDATE schema_migrations SET version=6 WHERE version=8"
+			}
+			if _, err := db.DB.Exec(drop); err != nil {
+				db.Close()
+				t.Fatal(err)
 			}
 			if _, err := db.DB.Exec(priorVersion); err != nil {
 				db.Close()
@@ -66,7 +72,7 @@ func TestAccountLifecycleSchemaUpgrade(t *testing.T) {
 			}
 			defer db.Close()
 			var version int
-			if err = db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 7 {
+			if err = db.DB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 8 {
 				t.Fatalf("schema = %d, %v", version, err)
 			}
 			user, err := db.User(2)

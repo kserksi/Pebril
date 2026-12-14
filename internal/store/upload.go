@@ -182,7 +182,6 @@ func (s *Store) User(id int64) (User, error) {
 	return u, err
 }
 func (s *Store) ObjectReferenced(hash string) bool {
-	var n int
-	err := s.DB.QueryRow("SELECT (SELECT count(*) FROM images WHERE hash=?)+(SELECT count(*) FROM image_files WHERE hash=?)", hash, hash).Scan(&n)
-	return err != nil || n > 0
+	referenced, err := s.HasObjectReferences(hash)
+	return err != nil || referenced
 }
