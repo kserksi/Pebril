@@ -30,7 +30,7 @@ Conversion, public result links, private sharing, and individual gallery managem
 
 ## What is available today?
 
-This development build is **0.0.12-dev.1**. The built-in gallery provides image visibility controls, owner-managed private keys, personal tag libraries, and upload-time discovery. Cloudflare R2 is the supported object store through its S3-compatible API, with SQLite and MySQL both verified against R2. Restricting provider support to R2 keeps maintenance and compatibility testing within project capacity. Linux x64 development downloads and checksums are available on the [Releases page](https://github.com/kserksi/Pebril/releases).
+This development build is **0.0.12-dev.2**. The built-in gallery provides image visibility controls, owner-managed private keys, personal tag libraries, and upload-time discovery. Cloudflare R2 is the supported object store through its S3-compatible API, with SQLite and MySQL both verified against R2. Restricting provider support to R2 keeps maintenance and compatibility testing within project capacity. Linux x64 development downloads and checksums are available on the [Releases page](https://github.com/kserksi/Pebril/releases).
 
 | Capability | Current status |
 |---|---|
@@ -41,13 +41,13 @@ This development build is **0.0.12-dev.1**. The built-in gallery provides image 
 | Static conversion | PNG, JPEG, WebP, and deployment-enabled AVIF output |
 | Animation and SVG | Animated WebP/GIF, WebP covers, and sanitized SVG delivery |
 | Processing feedback and sharing | Per-image/batch feedback, task-slot waiting, retries, public results, and ordered URL/Markdown copying |
-| Browser recovery | Account-bound upload history, original-file reselection and manual clearing. Cancelled uploads stay stopped after account restoration. |
+| Browser recovery | Upload history stays with the account. Status checks pause in hidden tabs and resume on return. Cancelled uploads stay stopped after account restoration. Incomplete uploads can be reselected or cleared. |
 | Runtime setup | Independent Bash launcher, consented downloads, offline reuse, and component recovery |
 | Ordinary accounts | Registration, account status, and administrator controls for ordinary-user status, quota, and password reset |
-| Basic gallery | Owner/administrator views, image details and deletion, plus per-user tags and upload-day filtering |
+| Basic gallery | Owner and administrator views, image details, deletion, personal tags and upload-day filtering. Gallery pages and timeline counts exclude deleted accounts until restoration. |
 | Original downloads | Authenticated owner/administrator downloads when enabled and an original is retained |
 | Email and passwords | One verified primary address, optional verified auxiliary addresses, signed-in password changes, and self-service password recovery |
-| Account deletion and export | Administrators can restore a deleted account within 72 hours. During that window, the user can sign in only to export images as ZIP files. |
+| Account deletion and export | Administrators can restore a deleted account within 72 hours. During that window, the user can sign in only to export images. The export page checks the ZIP size and available save methods before downloading image data. |
 | Batch gallery management | Planned; unavailable |
 | Resource controls | Memory-based concurrency, restricted startup, and administrator warnings |
 | Private sharing | Per-image visibility and expiring, revocable owner-issued keys |
@@ -99,17 +99,25 @@ Run `./pebril.sh` and open `http://127.0.0.1:8080/` with the default settings. E
 
 On first deployment, create the administrator on the account page. No default credentials are supplied. After signing in, the administrator can manage ordinary users and inspect their images. With SMTP configured, ordinary users can register and sign in to upload and manage images.
 
-To change your password, open email settings. Codes go to your verified primary address by default. To use a verified auxiliary address, enter it with your exact username. Wait at least 60 seconds before resending. If a resend is rate-limited, you can still enter your current code. If delivery is uncertain, an earlier code may have stopped working.
+To change your password, open email settings. Codes go to your verified primary address by default. To use a verified auxiliary address, enter it with your exact username. Wait at least 60 seconds before resending. If a resend is rate-limited, you can still enter your current code. If delivery is uncertain, an earlier code may have stopped working. Restarting the server invalidates outstanding codes. Request a new code after the resend interval.
 
 PNG, JPEG, GIF, WebP, and SVG uploads are supported when enabled. AVIF requires deployment capability and its format switch; APNG is rejected. Raster uploads convert asynchronously to WebP at original dimensions and quality 80 by default. Originals are retained, animation receives a separate cover, and SVG is sanitized without rasterization. Configured resizing preserves aspect ratio without enlargement. Transparent JPEG output uses white.
 
 Upload-only tokens use `POST /api/v1/uploads` with a multipart `file` field and `Authorization: Bearer <token>`. HTTP201 indicates completion; HTTP202 is a processing receipt. Owner sessions can poll `GET /api/v1/uploads/:id`; upload tokens cannot query or retry tasks. This is not yet a PicGo-compatible workflow. The page shows processing failures and eligible temporary links or manual retries.
 
+Uploads and downloads have a five-minute transfer limit and a 15-second idle limit. An export can end sooner if the account's export window expires. Reverse proxies can impose shorter limits. If a connection drops, check the gallery before uploading the same file again.
+
+The export page shows the number of eligible images and the ZIP size including headers. Browser downloads support up to 256 MiB. Where supported, saving directly to disk allows larger archives. Both methods produce one ZIP with up to 65,534 entries and 4,294,967,294 bytes including headers. Cancelling or failing preparation uses none of the five confirmed exports.
+
 Deploy external access behind HTTPS. Web sessions use protected cookies; web writes require same-origin requests and CSRF protection. Never put credentials in URLs.
 
 ### Upgrades and migration
 
-For upgrades, stop the service, back up configuration and data, and deploy into a new directory while preserving configured data paths. Do not replace live configuration with examples.
+**Back up before starting this build.** Stop the service and save a matching copy of the previous executable and runtime, configuration, database and image objects. Deploy into a new directory while preserving configured data paths. Keep live configuration separate from the examples.
+
+Startup upgrades SQLite and MySQL to schema 8 and builds an image hash index. Allow extra time and disk space on large libraries. If MySQL stopped after creating the index, restart this build on the same database to verify it and finish the upgrade.
+
+An older build cannot open a schema 8 database. To roll back before new writes, stop the service and restore the entire matching backup. Never lower the recorded schema version by hand. If the upgraded service has accepted writes, stop further writes and reconcile those changes before restoring a backup.
 
 Changing configuration does not migrate data. For stopped, backed-up SQLite/local deployments, use `./pebril.sh migrate --source-root PATH --target-root PATH` with separate prepared source and target directories. Verify the target before switching traffic and retain the original matching binary/configuration/data backup for rollback. An unexpected MySQL connection loss requires stopping every old instance before offline `recover-database`.
 
@@ -125,7 +133,7 @@ With Go 1.26.10, GCC, Rust/Cargo 1.95.0, pkg-config, compatible libvips developm
 
 For each release, synchronize this README's version, release/download links, available capabilities, and remaining scope before building and pushing. Verify the packaged README matches the approved source, then check the live README and release links after publication. Do not claim an unpublished version is available. Published tags and assets remain unchanged when correcting documentation.
 
-Checks cover Go build/vet/race with `nomsgpack,image_worker` tags, Rust, JavaScript logic, accounts/gallery, uploads/conversion, and bootstrap behavior. Integration scripts are in `tests/integration/`; pinned Linux userspace checks are in `tests/compatibility/`. Bootstrap tests use explicit helper doubles for authorization paths. Debian 12, Ubuntu 22.04, and Rocky Linux 9.8 userspace checks share one kernel; they do not establish independent-machine compatibility. Resource checks cover startup consent, concurrency and cooldown, AVIF task recovery, and administrator-only warnings. Low-memory integration uses controlled memory metadata, not an enforced memory quota. Real privileged installation, representative memory-pressure benchmarks, and full-product acceptance remain open.
+Checks cover Go build, vet and race tests with `nomsgpack,image_worker` tags, Rust, JavaScript logic, accounts, gallery access, uploads, conversion, delayed transfers, email response timing and bootstrap behavior. Integration scripts are in `tests/integration/`; pinned Linux userspace checks are in `tests/compatibility/`. Bootstrap tests use explicit helper doubles for authorization paths. Debian 12, Ubuntu 22.04, and Rocky Linux 9.8 userspace checks share one kernel; they do not establish independent-machine compatibility. Resource checks cover startup consent, concurrency and cooldown, AVIF task recovery, and administrator-only warnings. Low-memory integration uses controlled memory metadata, not an enforced memory quota. Real privileged installation, representative memory-pressure benchmarks, and full-product acceptance remain open.
 
 ## Repository layout
 
