@@ -320,7 +320,7 @@ func galleryList(authentication *auth.Service, service *uploads.Service) gin.Han
 			if !offsetGiven {
 				offset = 0
 			}
-			images, total, err := service.DB.ListImages(session.User.ID, scope == "all", limit, offset)
+			images, total, err := service.DB.ListImages(c.Request.Context(), session.User.ID, scope == "all", limit, offset)
 			if err != nil {
 				galleryError(c, err)
 				return

@@ -135,21 +135,36 @@ func (s *Store) Image(id string) (Image, error) {
 }
 
 func readImage(tx *sql.Tx, id string) (Image, error) {
-	var i Image
-	var policy []byte
-	err := tx.QueryRow("SELECT id,user_id,state,format,bytes,width,height,frames,created_at,error,hash,policy,generation,attempts,next_run,fallback,delivered,visibility FROM images WHERE id=?", id).Scan(&i.ID, &i.UserID, &i.State, &i.Format, &i.Bytes, &i.Width, &i.Height, &i.Frames, &i.Created, &i.Error, &i.Hash, &policy, &i.Generation, &i.Attempts, &i.NextRun, &i.Temporary, &i.Delivered, &i.Visibility)
+	i, err := scanImage(tx.QueryRow("SELECT "+imageColumns+" FROM images WHERE id=?", id))
 	if err != nil {
 		return i, err
 	}
-	err = json.Unmarshal(policy, &i.Policy)
-	files, e := readFiles(tx, id)
-	if e != nil {
-		return i, e
+	files, err := readFiles(tx, id)
+	if err != nil {
+		return i, err
 	}
+	i.attachFiles(files)
+	return i, nil
+}
+
+const imageColumns = "id,user_id,state,format,bytes,width,height,frames,created_at,error,hash,policy,generation,attempts,next_run,fallback,delivered,visibility"
+
+func scanImage(row interface{ Scan(...any) error }) (Image, error) {
+	var i Image
+	var policy []byte
+	err := row.Scan(&i.ID, &i.UserID, &i.State, &i.Format, &i.Bytes, &i.Width, &i.Height, &i.Frames, &i.Created, &i.Error, &i.Hash, &policy, &i.Generation, &i.Attempts, &i.NextRun, &i.Temporary, &i.Delivered, &i.Visibility)
+	if err == nil {
+		err = json.Unmarshal(policy, &i.Policy)
+	}
+	return i, err
+}
+
+func (i *Image) attachFiles(files []ImageFile) {
 	i.Files = files
-	i.Retryable = i.State == "failed" && FileRole(files, "original").Hash != ""
+	original := FileRole(files, "original").Hash != ""
+	i.Retryable = i.State == "failed" && original
 	i.TotalBytes = LogicalBytes(files)
-	i.Temporary = i.State != "completed" && i.Temporary && i.Policy.Policy.OriginalFallback && FileRole(files, "original").Hash != ""
+	i.Temporary = i.State != "completed" && i.Temporary && i.Policy.Policy.OriginalFallback && original
 	for _, f := range files {
 		if f.Role == "cover" {
 			i.CoverURL = "/image/" + i.ID + "/cover"
@@ -158,8 +173,8 @@ func readImage(tx *sql.Tx, id string) (Image, error) {
 	if i.State == "completed" || i.Temporary {
 		i.URL = "/image/" + i.ID
 	}
-	return i, err
 }
+
 func (s *Store) ReceivedUploads() ([]string, error) {
 	rows, err := s.DB.Query("SELECT id FROM images WHERE state='received' ORDER BY created_at")
 	if err != nil {

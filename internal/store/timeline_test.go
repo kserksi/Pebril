@@ -430,3 +430,76 @@ func pageIDs(page GalleryPage) []string {
 	}
 	return ids
 }
+
+func TestGalleryPagesMatchReceiptsAcrossAccountDeletion(t *testing.T) {
+	eachStore(t, mysqlTestLane, func(t *testing.T, db *Store) {
+		ctx := t.Context()
+		admin := testUser(t, db, "admin", true)
+		member := testUser(t, db, "member", false)
+		filter := GalleryFilter{UserID: admin, Admin: true, All: true}
+		testImage(t, db, "a", admin, 1000)
+		for _, id := range []string{"b", "c", "d"} {
+			testImage(t, db, id, member, 1000)
+		}
+		files := func(id string, roles ...string) {
+			t.Helper()
+			for _, role := range roles {
+				hash := strings.Repeat("a", 64)
+				if role == "cover" {
+					hash = strings.Repeat("c", 64)
+				}
+				if _, err := db.DB.Exec("INSERT INTO image_files(image_id,role,hash,bytes,format,width,height,frames) VALUES(?,?,?,7,'png',2,3,1)", id, role, hash); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		files("b", "result")
+		files("c", "original")
+		files("d", "result", "cover", "original")
+		if _, err := db.DB.Exec("UPDATE images SET state='failed',fallback=1 WHERE id='c'"); err != nil {
+			t.Fatal(err)
+		}
+
+		check := func(ids ...string) {
+			t.Helper()
+			var want []Image
+			for _, id := range ids {
+				image, err := db.Image(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, image)
+			}
+			if len(want) == 4 && (want[0].TotalBytes != 14 || want[0].CoverURL == "" || !want[1].Retryable || !want[1].Temporary || want[2].TotalBytes != 7 || want[3].Files != nil) {
+				t.Fatal("Invalid receipt fixtures")
+			}
+			days, err := db.TimelineBuckets(ctx, filter)
+			if err != nil || len(days) != 1 || days[0].Count != len(want) {
+				t.Fatalf("timeline = %v, %v", days, err)
+			}
+			var cursor *GalleryCursor
+			for start := 0; start < len(want); start += 2 {
+				end := min(start+2, len(want))
+				rows, total, err := db.ListImages(ctx, admin, true, 2, start)
+				if err != nil || total != len(want) || !reflect.DeepEqual(rows, want[start:end]) {
+					t.Fatalf("offset %d does not match receipts for %v (total %d, %v)", start, ids, total, err)
+				}
+				page, err := db.GalleryImages(ctx, filter, cursor, 2)
+				if err != nil || page.Total != total || !reflect.DeepEqual(rows, page.Images) || (page.Next != nil) != (end < len(want)) {
+					t.Fatalf("keyset page = %v, total %d, next %v, %v", pageIDs(page), page.Total, page.Next, err)
+				}
+				cursor = page.Next
+			}
+		}
+		check("d", "c", "b", "a")
+		now := time.Now()
+		if _, err := db.BeginAccountDeletion(admin, member, now); err != nil {
+			t.Fatal(err)
+		}
+		check("a")
+		if err := db.RestoreAccount(admin, member, now.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		check("d", "c", "b", "a")
+	})
+}

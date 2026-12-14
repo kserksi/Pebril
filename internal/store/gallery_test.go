@@ -33,19 +33,19 @@ func TestGalleryOrderingPaginationAndLiveAuthority(t *testing.T) {
 	if _, err = db.DB.Exec("UPDATE images SET created_at=10"); err != nil {
 		t.Fatal(err)
 	}
-	images, total, err := db.ListImages(first.UserID, false, 1, 1)
+	images, total, err := db.ListImages(t.Context(), first.UserID, false, 1, 1)
 	if err != nil || total != 3 || len(images) != 1 || images[0].ID != "b" {
 		t.Fatal("Owner page did not use stable upload-time ordering", images, total, err)
 	}
-	images, total, err = db.ListImages(admin, true, 10, 0)
+	images, total, err = db.ListImages(t.Context(), admin, true, 10, 0)
 	if err != nil || total != 4 || len(images) != 4 || images[0].ID != "d" {
 		t.Fatal("Administrator cannot list all records", images, total, err)
 	}
-	images, total, err = db.ListImages(first.UserID, false, 10, 100)
+	images, total, err = db.ListImages(t.Context(), first.UserID, false, 10, 100)
 	if err != nil || total != 3 || images == nil || len(images) != 0 {
 		t.Fatal("Empty page lost total or JSON list semantics", images, total, err)
 	}
-	if _, _, err = db.ListImages(other, true, 10, 0); !errors.Is(err, ErrPermission) {
+	if _, _, err = db.ListImages(t.Context(), other, true, 10, 0); !errors.Is(err, ErrPermission) {
 		t.Fatal("Ordinary account widened gallery scope", err)
 	}
 	if _, err = db.GalleryImage(first.ID, other, true); !errors.Is(err, sql.ErrNoRows) {

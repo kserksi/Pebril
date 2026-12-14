@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 )
@@ -18,55 +19,95 @@ func galleryAccess(tx *sql.Tx, user int64, admin bool) (bool, error) {
 	return admin && actualAdmin && status == "active", nil
 }
 
-func (s *Store) ListImages(user int64, all bool, limit, offset int) ([]Image, int, error) {
-	images := []Image{}
-	if limit < 1 || offset < 0 {
-		return images, 0, errors.New("Invalid gallery pagination")
+func (s *Store) ListImages(ctx context.Context, user int64, all bool, limit, offset int) ([]Image, int, error) {
+	if limit < 1 || limit > MaxGalleryLimit || offset < 0 {
+		return []Image{}, 0, errors.New("Invalid gallery pagination")
 	}
-	tx, err := s.DB.Begin()
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer tx.Rollback()
-	admin, err := galleryAccess(tx, user, all)
+	where, args, _, err := galleryScope(ctx, tx, GalleryFilter{UserID: user, Admin: all, All: all})
 	if err != nil {
 		return nil, 0, err
-	}
-	if all && !admin {
-		return nil, 0, ErrPermission
 	}
 	var total int
-	if err = tx.QueryRow("SELECT count(*) FROM images WHERE (user_id=? OR ?) AND user_id IN (SELECT id FROM users WHERE status IN ('active','banned'))", user, admin).Scan(&total); err != nil {
+	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM images"+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := tx.Query("SELECT id FROM images WHERE (user_id=? OR ?) AND user_id IN (SELECT id FROM users WHERE status IN ('active','banned')) ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?", user, admin, limit, offset)
+	images, _, err := readImagePage(ctx, tx, where+galleryOrder+" OFFSET ?", append(args, limit, offset), min(limit, max(0, total-offset)))
 	if err != nil {
 		return nil, 0, err
 	}
-	var ids []string
+	return images, total, tx.Commit()
+}
+
+const galleryOrder = " ORDER BY images.created_at DESC,images.id DESC LIMIT ?"
+
+// Page images before fetching roles so multiple files cannot shift pagination.
+// Both queries use the same snapshot and never overlap on the connection.
+func readImagePage(ctx context.Context, tx *sql.Tx, suffix string, args []any, limit int) ([]Image, bool, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT "+imageColumns+" FROM images"+suffix, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	images := make([]Image, 0, limit)
+	more := false
 	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, 0, err
+		if len(images) == limit {
+			// A keyset page reads one extra row solely to decide on the cursor.
+			more = true
+			break
 		}
-		ids = append(ids, id)
-	}
-	err = rows.Err()
-	if closeErr := rows.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return nil, 0, err
-	}
-	for _, id := range ids {
-		image, err := readImage(tx, id)
+		image, err := scanImage(rows)
 		if err != nil {
-			return nil, 0, err
+			rows.Close()
+			return nil, false, err
 		}
 		images = append(images, image)
 	}
-	return images, total, tx.Commit()
+	if err = rows.Close(); err != nil {
+		return nil, false, err
+	}
+	if err = rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(images) == 0 {
+		return images, false, nil
+	}
+
+	ids := make([]any, len(images))
+	byID := make(map[string]*Image, len(images))
+	for j := range images {
+		ids[j] = images[j].ID
+		byID[images[j].ID] = &images[j]
+	}
+	query := "SELECT image_id,role,hash,bytes,format,width,height,frames FROM image_files WHERE image_id IN (" + sqlPlaceholders(len(ids)) + ") ORDER BY image_id,role"
+	files, err := tx.QueryContext(ctx, query, ids...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer files.Close()
+	for files.Next() {
+		var id string
+		var f ImageFile
+		if err = files.Scan(&id, &f.Role, &f.Hash, &f.Bytes, &f.Format, &f.Width, &f.Height, &f.Frames); err != nil {
+			return nil, false, err
+		}
+		image := byID[id]
+		if image == nil {
+			return nil, false, errors.New("File does not belong to the selected gallery page")
+		}
+		image.Files = append(image.Files, f)
+	}
+	if err = files.Err(); err != nil {
+		return nil, false, err
+	}
+	for j := range images {
+		images[j].attachFiles(images[j].Files)
+	}
+	return images, more, nil
 }
 
 func galleryImage(tx *sql.Tx, id string, user int64, admin bool) (Image, error) {

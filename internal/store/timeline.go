@@ -103,43 +103,17 @@ func (s *Store) GalleryImages(ctx context.Context, filter GalleryFilter, before 
 	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM images"+where, args...).Scan(&page.Total); err != nil {
 		return page, err
 	}
-	query := "SELECT id FROM images" + where
-	queryArgs := append([]any{}, args...)
+	query := where
+	queryArgs := args
 	if before != nil {
 		query += " AND (images.created_at<? OR (images.created_at=? AND images.id<?))"
 		queryArgs = append(queryArgs, before.CreatedAt, before.CreatedAt, before.ID)
 	}
-	query += " ORDER BY images.created_at DESC,images.id DESC LIMIT ?"
-	queryArgs = append(queryArgs, page.Limit+1)
-	rows, err := tx.QueryContext(ctx, query, queryArgs...)
+	images, more, err := readImagePage(ctx, tx, query+galleryOrder, append(queryArgs, page.Limit+1), min(page.Limit, page.Total))
 	if err != nil {
 		return page, err
 	}
-	ids := make([]string, 0, page.Limit+1)
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return page, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return page, err
-	}
-	rows.Close()
-	more := len(ids) > page.Limit
-	if more {
-		ids = ids[:page.Limit]
-	}
-	for _, id := range ids {
-		image, err := readImage(tx, id)
-		if err != nil {
-			return page, err
-		}
-		page.Images = append(page.Images, image)
-	}
+	page.Images = images
 	if more && len(page.Images) > 0 {
 		last := page.Images[len(page.Images)-1]
 		next := GalleryCursor{CreatedAt: last.Created, ID: last.ID}
@@ -271,8 +245,7 @@ func galleryScope(ctx context.Context, tx *sql.Tx, filter GalleryFilter) (string
 	conditions := make([]string, 0, 4)
 	args := make([]any, 0, 8)
 	if filter.All {
-		conditions = append(conditions, "(images.user_id=? OR ?)")
-		args = append(args, filter.UserID, allowedAdmin)
+		conditions = append(conditions, "images.user_id IN (SELECT id FROM users WHERE status IN ('active','banned'))")
 	} else {
 		conditions = append(conditions, "images.user_id=?")
 		args = append(args, filter.UserID)
@@ -297,7 +270,7 @@ func galleryScope(ctx context.Context, tx *sql.Tx, filter GalleryFilter) (string
 		if !complete {
 			return "", nil, true, nil
 		}
-		placeholders := tagPlaceholders(len(ids))
+		placeholders := sqlPlaceholders(len(ids))
 		if mode == TagMatchAny {
 			conditions = append(conditions, "EXISTS (SELECT 1 FROM image_tags it WHERE it.image_id=images.id AND it.tag_id IN ("+placeholders+"))")
 			for _, id := range ids {
@@ -323,7 +296,7 @@ func resolveTagIDs(ctx context.Context, tx *sql.Tx, userID int64, names []string
 	for _, name := range names {
 		args = append(args, name)
 	}
-	query := "SELECT id,name FROM tags WHERE user_id=? AND name IN (" + tagPlaceholders(len(names)) + ")"
+	query := "SELECT id,name FROM tags WHERE user_id=? AND name IN (" + sqlPlaceholders(len(names)) + ")"
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, false, err
@@ -351,8 +324,8 @@ func resolveTagIDs(ctx context.Context, tx *sql.Tx, userID int64, names []string
 	return ids, true, nil
 }
 
-// tagPlaceholders returns n comma-separated '?' placeholders.
-func tagPlaceholders(n int) string {
+// sqlPlaceholders returns n comma-separated '?' placeholders.
+func sqlPlaceholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
