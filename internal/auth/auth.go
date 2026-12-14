@@ -26,10 +26,11 @@ var ErrInitialized = errors.New("Site is already initialized")
 var ErrInput = errors.New("Username must contain 1 to 64 bytes without surrounding whitespace or control characters; password must contain 1 to 72 bytes")
 
 type Service struct {
-	DB      *store.Store
-	Mail    Mailer
-	dummy   []byte
-	codeKey string
+	DB        *store.Store
+	Mail      Mailer
+	dummy     []byte
+	codeKey   string
+	emailWork chan struct{}
 }
 type Session struct {
 	User    store.User
@@ -44,7 +45,7 @@ func New(db *store.Store) (*Service, error) {
 		return nil, err
 	}
 	dummy, err := bcrypt.GenerateFromPassword([]byte(random), PasswordCost)
-	return &Service{DB: db, dummy: dummy, codeKey: random}, err
+	return &Service{DB: db, dummy: dummy, codeKey: random, emailWork: make(chan struct{}, 1)}, err
 }
 func Secret() (string, error) {
 	var bytes [32]byte

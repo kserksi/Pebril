@@ -333,134 +333,198 @@ func (s *Service) emailTargets(tx *sql.Tx, challenge *emailChallenge, address st
 	}
 }
 
+// FinishEmail serializes expensive password work without holding the only
+// business connection. A queued duplicate must re-read the challenge before
+// spending CPU, and cancellation while waiting must not consume an attempt.
 func (s *Service) FinishEmail(ctx context.Context, purpose, id, firstCode, secondCode, password string, session *Session) (string, error) {
 	if len(id) != 43 || len(firstCode) > 6 || len(secondCode) > 6 {
 		return "", ErrEmailCode
 	}
+	request := emailSubmission{
+		id: id, purpose: purpose, session: session,
+		first: s.codeDigest(id, "first", firstCode), second: s.codeDigest(id, "second", secondCode),
+	}
+	var prepared *emailCheck
+	var hash []byte
+	validPassword := true
+	switch purpose {
+	case EmailRegister, EmailRecover, EmailPassword, EmailBindPrimary:
+		select {
+		case s.emailWork <- struct{}{}:
+			defer func() { <-s.emailWork }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		check, err := s.prepareEmail(ctx, request)
+		if err != nil {
+			return "", err
+		}
+		prepared = &check
+		if purpose == EmailBindPrimary {
+			validPassword = valid(check.challenge.username, password) && bcrypt.CompareHashAndPassword(check.verifier, []byte(password)) == nil
+		} else {
+			if purpose == EmailRegister && !valid(check.challenge.username, password) {
+				return "", ErrInput
+			}
+			hash, err = passwordHash(password)
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	return s.completeEmail(ctx, request, prepared, hash, validPassword)
+}
+
+type emailSubmission struct {
+	id, purpose, first, second string
+	session                    *Session
+}
+
+type emailCheck struct {
+	challenge emailChallenge
+	verifier  []byte
+}
+
+func (s *Service) prepareEmail(ctx context.Context, request emailSubmission) (emailCheck, error) {
+	tx, err := s.DB.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return emailCheck{}, err
+	}
+	defer tx.Rollback()
+	return s.checkEmail(tx, request)
+}
+
+func (s *Service) completeEmail(ctx context.Context, request emailSubmission, prepared *emailCheck, hash []byte, validPassword bool) (string, error) {
 	tx, err := s.DB.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
-	var challenge emailChallenge
-	err = tx.QueryRow("SELECT username,user_id,session_hash,first_address,second_address,first_digest,second_digest,attempts FROM email_challenges WHERE challenge=? AND purpose=? AND expires>?", id, purpose, time.Now().UnixMilli()).
-		Scan(&challenge.username, &challenge.user, &challenge.session, &challenge.first, &challenge.second, &challenge.firstDigest, &challenge.secondDigest, &challenge.attempts)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrEmailCode
-	}
+	current, err := s.checkEmail(tx, request)
 	if err != nil {
 		return "", err
 	}
-	if challenge.session != "" {
-		if session == nil || challenge.session != Digest(session.Token) || challenge.user.Int64 != session.User.ID {
-			return "", ErrCredentials
-		}
-		if err := s.checkEmailSession(tx, challenge.user.Int64, challenge.session); err != nil {
-			return "", err
-		}
-	}
-	if challenge.attempts >= emailCodeAttempts {
-		return "", ErrEmailLimit
-	}
-	validFirst := hmac.Equal([]byte(s.codeDigest(id, "first", firstCode)), []byte(challenge.firstDigest))
-	validSecond := challenge.second == "" || hmac.Equal([]byte(s.codeDigest(id, "second", secondCode)), []byte(challenge.secondDigest))
-	if validFirst && validSecond && purpose == EmailBindPrimary {
-		var hash []byte
-		if err := tx.QueryRow("SELECT password FROM users WHERE id=?", challenge.user.Int64).Scan(&hash); err != nil {
-			return "", err
-		}
-		validFirst = valid(challenge.username, password) && bcrypt.CompareHashAndPassword(hash, []byte(password)) == nil
-	}
-	if !validFirst || !validSecond || challenge.first == "" {
-		if _, err := tx.Exec("UPDATE email_challenges SET attempts=attempts+1 WHERE challenge=?", id); err != nil {
-			return "", err
-		}
-		if err := tx.Commit(); err != nil {
-			return "", err
-		}
+	// A resend, expiry, changed mailbox, reset, revocation or deletion while
+	// bcrypt ran invalidates the original operation.
+	if prepared != nil && (prepared.challenge != current.challenge || !hmac.Equal(prepared.verifier, current.verifier)) {
 		return "", ErrEmailCode
 	}
-	if _, err := tx.Exec("DELETE FROM email_challenges WHERE challenge=?", id); err != nil {
+	if !validPassword {
+		return "", failEmailAttempt(tx, request.id)
+	}
+	if _, err := tx.Exec("DELETE FROM email_challenges WHERE challenge=?", request.id); err != nil {
 		return "", err
 	}
-	if err := s.applyEmail(tx, purpose, challenge, password); err != nil {
+	if err := s.applyEmail(tx, request.purpose, current.challenge, hash); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
-	return challenge.username, nil
+	return current.challenge.username, nil
 }
 
-func (s *Service) applyEmail(tx *sql.Tx, purpose string, challenge emailChallenge, password string) error {
+func failEmailAttempt(tx *sql.Tx, id string) error {
+	if _, err := tx.Exec("UPDATE email_challenges SET attempts=attempts+1 WHERE challenge=?", id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return ErrEmailCode
+}
+
+// An invalid submission commits just its attempt. Valid submissions leave the
+// transaction open so the caller can apply all credential changes atomically.
+func (s *Service) checkEmail(tx *sql.Tx, request emailSubmission) (emailCheck, error) {
+	challenge := emailChallenge{id: request.id, purpose: request.purpose}
+	err := tx.QueryRow("SELECT username,user_id,session_hash,first_address,second_address,first_digest,second_digest,attempts,expires FROM email_challenges WHERE challenge=? AND purpose=? AND expires>?", request.id, request.purpose, time.Now().UnixMilli()).
+		Scan(&challenge.username, &challenge.user, &challenge.session, &challenge.first, &challenge.second, &challenge.firstDigest, &challenge.secondDigest, &challenge.attempts, &challenge.expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return emailCheck{}, ErrEmailCode
+	}
+	if err != nil {
+		return emailCheck{}, err
+	}
+	if challenge.session != "" {
+		session := request.session
+		if session == nil || challenge.session != Digest(session.Token) || challenge.user.Int64 != session.User.ID {
+			return emailCheck{}, ErrCredentials
+		}
+		if err := s.checkEmailSession(tx, challenge.user.Int64, challenge.session); err != nil {
+			return emailCheck{}, err
+		}
+	}
+	if challenge.attempts >= emailCodeAttempts {
+		return emailCheck{}, ErrEmailLimit
+	}
+	validFirst := hmac.Equal([]byte(request.first), []byte(challenge.firstDigest))
+	validSecond := challenge.second == "" || hmac.Equal([]byte(request.second), []byte(challenge.secondDigest))
+	if !validFirst || !validSecond || challenge.first == "" {
+		return emailCheck{}, failEmailAttempt(tx, request.id)
+	}
+	check := emailCheck{challenge: challenge}
+	switch request.purpose {
+	case EmailRegister:
+		err = emailAvailable(tx, challenge.first)
+	case EmailPassword, EmailRecover:
+		query := "SELECT u.password FROM account_emails e JOIN users u ON u.id=e.user_id WHERE u.status='active' AND u.username=? AND e.user_id=? AND e.address=?"
+		if request.purpose == EmailRecover {
+			query += " AND e.primary_owner=u.id"
+		}
+		err = tx.QueryRow(query, challenge.username, challenge.user.Int64, challenge.first).Scan(&check.verifier)
+	case EmailBindPrimary:
+		if err = emailAvailable(tx, challenge.first); err != nil {
+			return emailCheck{}, err
+		}
+		err = tx.QueryRow("SELECT password FROM users WHERE id=? AND username=? AND status='active' AND NOT EXISTS (SELECT 1 FROM account_emails WHERE primary_owner=users.id)", challenge.user.Int64, challenge.username).Scan(&check.verifier)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return emailCheck{}, ErrEmailCode
+	}
+	return check, err
+}
+
+func (s *Service) applyEmail(tx *sql.Tx, purpose string, challenge emailChallenge, hash []byte) error {
 	userID := challenge.user.Int64
 	switch purpose {
 	case EmailRegister:
-		if !valid(challenge.username, password) {
-			return ErrInput
-		}
-		if err := emailAvailable(tx, challenge.first); err != nil {
-			return err
-		}
-		hash, err := passwordHash(password)
+		id, err := registerAccount(tx, challenge.username, hash)
 		if err != nil {
 			return err
 		}
-		userID, err = registerAccount(tx, challenge.username, hash)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec("INSERT INTO account_emails(address,user_id,primary_owner) VALUES(?,?,?)", challenge.first, userID, userID)
+		_, err = tx.Exec("INSERT INTO account_emails(address,user_id,primary_owner) VALUES(?,?,?)", challenge.first, id, id)
 		return err
 	case EmailPassword, EmailRecover:
-		var address string
-		query := "SELECT e.address FROM account_emails e JOIN users u ON u.id=e.user_id WHERE u.status='active' AND e.user_id=? AND e.address=?"
-		if purpose == EmailRecover {
-			query += " AND e.primary_owner=u.id"
-		}
-		err := tx.QueryRow(query, userID, challenge.first).Scan(&address)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrEmailCode
-		}
-		if err != nil {
-			return err
-		}
-		hash, err := passwordHash(password)
-		if err != nil {
-			return err
-		}
 		return replacePassword(tx, userID, hash)
-	case EmailBindPrimary, EmailChangePrimary, EmailAddAuxiliary:
+	case EmailBindPrimary:
+		if _, err := tx.Exec("INSERT INTO account_emails(address,user_id,primary_owner) VALUES(?,?,?)", challenge.first, userID, userID); err != nil {
+			return err
+		}
+		_, err := tx.Exec("DELETE FROM email_challenges WHERE user_id=?", userID)
+		return err
+	case EmailChangePrimary, EmailAddAuxiliary:
 		primary, err := primaryEmail(tx, userID)
 		if err != nil {
 			return err
 		}
-		address := challenge.second
-		var primaryOwner any = userID
-		if purpose == EmailBindPrimary {
-			if primary != "" {
-				return ErrEmailCode
-			}
-			address = challenge.first
-		} else if primary != challenge.first {
+		if primary != challenge.first {
 			return ErrEmailCode
 		}
-		if err := emailAvailable(tx, address); err != nil {
+		if err := emailAvailable(tx, challenge.second); err != nil {
 			return err
 		}
-		if purpose == EmailChangePrimary {
-			if _, err := tx.Exec("DELETE FROM account_emails WHERE primary_owner=?", userID); err != nil {
-				return err
-			}
-		} else if purpose == EmailAddAuxiliary {
-			primaryOwner = nil
-		}
-		if _, err := tx.Exec("INSERT INTO account_emails(address,user_id,primary_owner) VALUES(?,?,?)", address, userID, primaryOwner); err != nil {
+		if purpose == EmailAddAuxiliary {
+			_, err = tx.Exec("INSERT INTO account_emails(address,user_id,primary_owner) VALUES(?,?,NULL)", challenge.second, userID)
 			return err
 		}
-		if purpose != EmailAddAuxiliary {
-			_, err = tx.Exec("DELETE FROM email_challenges WHERE user_id=?", userID)
+		if _, err = tx.Exec("DELETE FROM account_emails WHERE primary_owner=?", userID); err != nil {
+			return err
 		}
+		if _, err = tx.Exec("INSERT INTO account_emails(address,user_id,primary_owner) VALUES(?,?,?)", challenge.second, userID, userID); err != nil {
+			return err
+		}
+		_, err = tx.Exec("DELETE FROM email_challenges WHERE user_id=?", userID)
 		return err
 	default:
 		return ErrEmailInput
