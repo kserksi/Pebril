@@ -460,6 +460,10 @@ with MailSink() as sink:
   assert.equal(download.suggestedFilename(), 'pebril-images.zip');
   await wait(page, () => document.querySelector('#export-remaining').textContent === '4');
   const archive = await fs.readFile(await download.path());
+  const summary = page.locator('#export-summary');
+  assert(await summary.isVisible());
+  assert((await summary.textContent()).includes(archive.length.toLocaleString('en-US') + ' bytes including ZIP headers'));
+  assert.match(await summary.textContent(), /download the ZIP/);
   const extracted = spawnSync('python3', ['-B', '-c', [
     'import io, sys, zipfile',
     'with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as archive:',

@@ -22,26 +22,32 @@ function record(signature, length, fields16 = [], fields32 = []) {
   return bytes;
 }
 
-function prepare(files, byteLimit) {
+function prepare(files, byteLimit, capacity) {
   if (!Array.isArray(files) || !files.length) {
     throw new Error('There are no images to export.');
   }
-  if (files.length >= 0xffff) {
-    throw new Error('This export exceeds the ZIP image count limit.');
-  }
   const names = new Set();
   let total = 22; // End of central directory.
-  const entries = files.map(file => {
-    if (typeof file.id !== 'string' || typeof file.name !== 'string' ||
+  const entries = [];
+  const count = files.length;
+  const tooMany = count >= 0xffff;
+  for (const file of files) {
+    if (!file || typeof file.id !== 'string' || typeof file.name !== 'string' || file.name.length > 0xffff ||
         !/^[a-z0-9_-]+\.[a-z0-9]+$/i.test(file.name) || names.has(file.name.toLowerCase()) ||
         !Number.isSafeInteger(file.bytes) || file.bytes < 0) {
       throw new Error('The server returned an invalid export file list.');
     }
+    // Valid names are ASCII. Count both copies without allocating ZIP records
+    // for manifests that cannot fit in the first place.
+    total += file.bytes + 30 + 16 + 46 + 2 * file.name.length;
+    if (tooMany || total > zip32Limit) continue;
     names.add(file.name.toLowerCase());
-    const name = nameEncoder.encode(file.name);
-    total += file.bytes + 30 + 16 + 46 + 2 * name.length;
-    return {id: file.id, name, bytes: file.bytes};
-  });
+    entries.push({id: file.id, name: nameEncoder.encode(file.name), bytes: file.bytes});
+  }
+  if (!Number.isSafeInteger(total)) throw new Error('The ZIP size exceeds the supported range.');
+  const fitsZip = !tooMany && total <= zip32Limit;
+  capacity?.({count, bytes: total, disk: fitsZip, browser: fitsZip && total <= browserZipLimit});
+  if (tooMany) throw new Error('This export exceeds the ZIP limit of 65,534 images.');
   if (total > zip32Limit) throw new Error('This export exceeds the 4 GiB ZIP limit.');
   if (total > byteLimit) throw new Error('This export exceeds the 256 MiB browser download limit.');
   return entries;
@@ -76,8 +82,8 @@ async function writePayload(body, size, write, signal) {
 
 // STORE preserves the downloaded bytes. The data descriptor follows each file so
 // the archive can be written a chunk at a time before its CRC is known.
-export async function writeZip(files, {open, write, signal, progress, byteLimit = zip32Limit}) {
-  const entries = prepare(files, byteLimit);
+export async function writeZip(files, {open, write, signal, progress, capacity, byteLimit = zip32Limit}) {
+  const entries = prepare(files, byteLimit, capacity);
   const directory = [];
   let position = 0;
   async function emit(bytes) {

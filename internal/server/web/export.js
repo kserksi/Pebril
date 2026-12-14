@@ -10,6 +10,7 @@ const disk = element('disk');
 const cancel = element('cancel');
 const confirm = element('confirm');
 const progress = element('progress');
+const summary = element('summary');
 const download = element('download');
 const status = element('status');
 const diskAvailable = typeof window.showSaveFilePicker === 'function';
@@ -49,7 +50,7 @@ function controls() {
   const unavailable = remaining < 1 || preparing || !!active || !!pending;
   start.disabled = unavailable;
   disk.hidden = !diskAvailable;
-  disk.disabled = unavailable;
+  disk.disabled = !diskAvailable || unavailable;
   cancel.hidden = !active || !active.cancellable;
   cancel.disabled = !!active?.controller.signal.aborted;
   confirm.hidden = !pending;
@@ -63,6 +64,10 @@ function setSession(value) {
     const expiry = new Date(value.expires_at);
     element('expiry').dateTime = expiry.toISOString();
     element('expiry').textContent = expiry.toLocaleString();
+  } else {
+    clearDownload();
+    summary.hidden = true;
+    summary.textContent = '';
   }
   controls();
 }
@@ -157,8 +162,24 @@ async function confirmCompletion() {
 }
 
 function cancelAttempt(job, keepalive = false) {
-  if (!job.path) return Promise.resolve();
-  return request(job.path, {method: 'DELETE', csrf: job.csrf, keepalive}).catch(() => {});
+  if (!job.path) return;
+  // Page dismissal and a failed or cancelled write may race.
+  return job.release ??= request(job.path, {method: 'DELETE', csrf: job.csrf, keepalive})
+    .then(() => null, error => error);
+}
+
+function showCapacity({count, bytes, browser, disk}) {
+  const size = `${count.toLocaleString('en-US')} ${count === 1 ? 'image' : 'images'} · ${bytes.toLocaleString('en-US')} bytes including ZIP headers. `;
+  let methods;
+  if (browser) {
+    methods = diskAvailable ? 'You can download the ZIP or save it directly to disk.' : 'You can download the ZIP.';
+  } else if (disk) {
+    methods = diskAvailable ? 'Choose “Save large ZIP to disk”.' : 'Use a browser that supports saving directly to disk.';
+  } else {
+    methods = 'Neither save method can fit these images in one ZIP.';
+  }
+  summary.textContent = size + methods;
+  summary.hidden = false;
 }
 
 async function buildArchive(toDisk) {
@@ -185,6 +206,7 @@ async function buildArchive(toDisk) {
   preparing = false;
   active = job;
   clearDownload();
+  summary.hidden = true;
   controls();
   status.textContent = 'Preparing image export…';
   const parts = [];
@@ -195,12 +217,18 @@ async function buildArchive(toDisk) {
     const manifest = await response.json();
     job.path = '/attempts/' + encodeURIComponent(manifest.id);
     signal.throwIfAborted();
-    if (fileHandle) writable = await fileHandle.createWritable();
     await writeZip(manifest.files, {
       signal,
+      capacity: showCapacity,
       byteLimit: fileHandle ? undefined : browserZipLimit,
       open: async id => (await request(job.path + '/files/' + encodeURIComponent(id), {signal})).body,
-      write: chunk => writable ? writable.write(chunk) : parts.push(chunk),
+      // Open the disk writer only after the manifest passes both ZIP limits.
+      write: async chunk => {
+        if (!fileHandle) return parts.push(chunk);
+        writable ??= await fileHandle.createWritable();
+        signal.throwIfAborted();
+        await writable.write(chunk);
+      },
       progress: (done, total) => {
         progress.hidden = false;
         progress.max = total;
@@ -217,10 +245,16 @@ async function buildArchive(toDisk) {
     await confirmCompletion();
   } catch (error) {
     if (writable) await writable.abort().catch(() => {});
-    await cancelAttempt(job);
+    const releaseError = await cancelAttempt(job);
     status.textContent = signal.aborted ? 'Export cancelled.' : error.message;
-    if ([401, 403].includes(error.statusCode)) setSession(null);
-    if ([409, 410].includes(error.statusCode)) await refreshSession().catch(() => {});
+    const codes = [error.statusCode, releaseError?.statusCode];
+    if (codes.some(code => code === 401 || code === 403)) {
+      setSession(null);
+    } else if (codes.some(code => [404, 409, 410].includes(code))) {
+      await refreshSession().catch(() => {});
+    } else if (releaseError) {
+      status.textContent += ' Could not verify cancellation. You may need to wait for the attempt to expire.';
+    }
   } finally {
     active = undefined;
     progress.hidden = true;
