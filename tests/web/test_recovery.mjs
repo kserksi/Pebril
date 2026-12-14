@@ -390,6 +390,20 @@ await retryConversion.listeners.click();
 assert.equal(requests(retrying).length, 2);
 assert.equal(retrying.timers.length, 0);
 
+// A manual conversion retry passes its receipt through the same scheduling rules as an upload.
+const converting = await browser();
+await converting.upload([file('retry.png')], [{body: {id: 'manual', state: 'failed', retryable: true}}]);
+const [, conversionStatus, conversionProgress] = converting.select('#upload-results').children[0].children;
+converting.state.poll = async () => response({id: 'manual', state: 'retry_wait', next_retry_at: Date.UTC(2030, 0, 1)});
+await conversionStatus.children.find(child => child.textContent === 'Retry conversion').listeners.click();
+assert.equal(conversionProgress.hidden, false);
+assert.match(conversionStatus.textContent, /2030/);
+converting.state.poll = async () => response(completed('manual').body);
+await converting.tick(15000);
+assert.equal(conversionProgress.value, 100);
+assert.deepEqual(converting.records(), []);
+assert.equal(converting.timers.length, 0);
+
 // Clearing history or logging out while a poll is in flight invalidates its response.
 for (const control of ['#clear-upload-history', '#logout']) {
   const late = await browser({saved: savedUpload()});

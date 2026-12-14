@@ -79,6 +79,9 @@ function verificationFlow(prefix, status, render, clearCodes) {
   function current(request) {
     return request === operation && request.session === sessionRevision;
   }
+  function canFinish() {
+    return Boolean(operation?.challenge && !operation.busy);
+  }
   function updateResend() {
     if (timer) clearTimeout(timer);
     edit.hidden = resend.hidden = !operation;
@@ -142,7 +145,11 @@ function verificationFlow(prefix, status, render, clearCodes) {
     render();
   });
   return {
-    get operation() { return operation; },
+    get active() { return Boolean(operation); },
+    get purpose() { return operation?.purpose; },
+    get hasChallenge() { return Boolean(operation?.challenge); },
+    get secondCode() { return Boolean(operation?.secondCode); },
+    get canSubmit() { return !operation || canFinish(); },
     reset,
     start(purpose, payload) {
       if (operation) return;
@@ -150,8 +157,8 @@ function verificationFlow(prefix, status, render, clearCodes) {
       return send();
     },
     async finish(data, complete) {
+      if (!canFinish()) return;
       const request = operation;
-      if (!request?.challenge || request.busy) return;
       request.busy = true;
       refreshForm();
       const path = request.purpose === 'register' ? 'register' : 'email/' + request.purpose + '/finish';
@@ -177,11 +184,10 @@ const emailVerification = verificationFlow('email', emailInput('status'), render
 });
 
 function registrationFields() {
-  const request = registration.operation;
   showField(document.querySelector('#register-email-label'), accountInput('email'), registering);
-  showField(document.querySelector('#register-code-label'), accountInput('code'), registering && Boolean(request?.challenge));
-  accountInput('email').readOnly = accountInput('username').readOnly = Boolean(request);
-  document.querySelector('#account-submit').disabled = Boolean(request && (request.busy || !request.challenge));
+  showField(document.querySelector('#register-code-label'), accountInput('code'), registering && registration.hasChallenge);
+  accountInput('email').readOnly = accountInput('username').readOnly = registration.active;
+  document.querySelector('#account-submit').disabled = !registration.canSubmit;
 }
 function closeEmailPanel() {
   emailRevision++;
@@ -203,24 +209,23 @@ function emailStartPayload(purpose) {
   return {email};
 }
 function renderEmailForm() {
-  const request = emailVerification.operation;
-  const purpose = request?.purpose || emailPurpose();
-  const pending = Boolean(request?.challenge);
+  const {active, hasChallenge, secondCode, canSubmit} = emailVerification;
+  const purpose = emailVerification.purpose || emailPurpose();
   const alternate = purpose === 'password' && emailInput('use-auxiliary').checked;
   const named = purpose === 'recover' || alternate;
   emailInput('title').textContent = purpose === 'recover' ? 'Recover your password' : 'Email and password settings';
-  showField(emailInput('operation-label'), emailInput('operation'), !request && emailOpen !== 'recover', false);
-  showField(emailInput('use-auxiliary-label'), emailInput('use-auxiliary'), !request && purpose === 'password', false);
-  showField(emailInput('username-label'), emailInput('username'), !request && named);
-  showField(emailInput('address-label'), emailInput('address'), !request && (purpose !== 'password' || alternate));
-  showField(emailInput('current-password-label'), emailInput('current-password'), purpose === 'bind-primary' && pending);
-  showField(emailInput('code-label'), emailInput('code'), pending);
-  showField(emailInput('second-code-label'), emailInput('second-code'), Boolean(request?.secondCode));
-  showField(emailInput('password-label'), emailInput('password'), pending && (purpose === 'password' || purpose === 'recover'));
+  showField(emailInput('operation-label'), emailInput('operation'), !active && emailOpen !== 'recover', false);
+  showField(emailInput('use-auxiliary-label'), emailInput('use-auxiliary'), !active && purpose === 'password', false);
+  showField(emailInput('username-label'), emailInput('username'), !active && named);
+  showField(emailInput('address-label'), emailInput('address'), !active && (purpose !== 'password' || alternate));
+  showField(emailInput('current-password-label'), emailInput('current-password'), purpose === 'bind-primary' && hasChallenge);
+  showField(emailInput('code-label'), emailInput('code'), hasChallenge);
+  showField(emailInput('second-code-label'), emailInput('second-code'), secondCode);
+  showField(emailInput('password-label'), emailInput('password'), hasChallenge && (purpose === 'password' || purpose === 'recover'));
   emailInput('address-caption').textContent = alternate ? 'Verified auxiliary email' : purpose === 'recover' ? 'Verified primary email' : 'Email address';
-  emailInput('code-caption').textContent = request?.secondCode ? 'Current primary email code' : 'Verification code';
-  emailInput('submit').textContent = pending ? 'Verify and continue' : 'Send verification code';
-  emailInput('submit').disabled = !emailReady || Boolean(request && (request.busy || !pending));
+  emailInput('code-caption').textContent = secondCode ? 'Current primary email code' : 'Verification code';
+  emailInput('submit').textContent = hasChallenge ? 'Verify and continue' : 'Send verification code';
+  emailInput('submit').disabled = !emailReady || !canSubmit;
 }
 emailInput('operation').addEventListener('change', renderEmailForm);
 emailInput('use-auxiliary').addEventListener('change', renderEmailForm);
@@ -269,14 +274,13 @@ emailInput('settings').addEventListener('click', async () => {
 emailForm.addEventListener('submit', async event => {
   event.preventDefault();
   if (!emailOpen || !emailReady) return;
-  const request = emailVerification.operation;
-  if (!request) {
+  if (!emailVerification.active) {
     const purpose = emailPurpose();
     return emailVerification.start(purpose, emailStartPayload(purpose));
   }
-  const {purpose} = request;
+  const {purpose, secondCode} = emailVerification;
   const input = {code: emailInput('code').value};
-  if (request.secondCode) input.second_code = emailInput('second-code').value;
+  if (secondCode) input.second_code = emailInput('second-code').value;
   if (purpose === 'bind-primary') input.password = emailInput('current-password').value;
   if (purpose === 'password' || purpose === 'recover') input.password = emailInput('password').value;
   await emailVerification.finish(input, () => {
@@ -380,7 +384,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && !receipts.flush()) refreshAccount();
 });
 function renderAccountMode() {
-  document.querySelector('#account-submit').textContent = initializing ? 'Create administrator' : registering ? (registration.operation?.challenge ? 'Register' : 'Send verification code') : 'Sign in';
+  document.querySelector('#account-submit').textContent = initializing ? 'Create administrator' : registering ? (registration.hasChallenge ? 'Register' : 'Send verification code') : 'Sign in';
   document.querySelector('#account-mode').hidden = initializing || Boolean(account) || !emailAvailable;
   document.querySelector('#account-mode').textContent = registering ? 'Use an existing account' : 'Create an account';
   accountInput('password').autocomplete = initializing || registering ? 'new-password' : 'current-password';
@@ -403,7 +407,7 @@ form.addEventListener('submit', async event => {
   const button = document.querySelector('#account-submit');
   if (button.disabled) return;
   const {username, email, password, code} = Object.fromEntries(new FormData(form));
-  if (registering && !registration.operation) return registration.start('register', {username, email});
+  if (registering && !registration.active) return registration.start('register', {username, email});
   async function signedIn(value) {
     form.reset();
     await loadAccount();
@@ -425,7 +429,7 @@ document.querySelector('#logout').addEventListener('click', async () => {
   catch (error) {
     await loadAccount().catch(() => {});
     if (account?.id === owner) {
-      for (const row of [...historyRows, ...results]) if (row.image && !imageFinished(row.image)) receipts.watch(row, owner);
+      for (const row of [...historyRows, ...results]) receipts.watch(row);
     }
     accountStatus.textContent = error.message;
   } finally { signingOut = false; }
@@ -695,7 +699,7 @@ function restorePending() {
     if (typeof record.id === 'string' && record.id) {
       row.image = {id: record.id, state: 'checking'};
       row.progress.removeAttribute('value'); row.status.textContent = 'Checking the server record...';
-      receipts.watch(row, account.id);
+      receipts.watch(row);
     } else {
       row.failed = true; row.progress.hidden = true;
       row.status.textContent = 'Incomplete or unconfirmed upload. Check the gallery first; selecting the original file starts another upload from zero.';
@@ -738,8 +742,7 @@ async function sendRows(rows) {
           if (account.status === 'banned' || String(account.quota) === '0') throw new Error('New uploads are disabled for this account.');
           const image = await uploadFile(row.file, row);
           if (revision !== sessionRevision || row.deleted) break;
-          row.image = image; renderImage(row);
-          if (!imageFinished(image)) receipts.watch(row, account.id);
+          acceptReceipt(row, image);
           break;
         } catch (error) {
           if (revision !== sessionRevision || row.deleted) break;
@@ -794,27 +797,51 @@ function imageState(image) {
   const completed = image?.state === 'completed';
   const failed = image?.state === 'failed';
   const cancelled = image?.state === 'cancelled';
+  const retrying = image?.state === 'retry_wait';
   const ready = completed && !image.temporary && Boolean(image.url);
   const temporary = !completed && !cancelled && image?.temporary;
   return {
-    ready, failed, cancelled,
+    ready, failed, cancelled, retrying,
+    nextRetryAt: retrying && Number.isFinite(image.next_retry_at) ? image.next_retry_at : 0,
     incomplete: completed && !ready,
     pending: !completed && !failed && !cancelled,
     link: ready || temporary ? image.url : ''
   };
 }
-function imageFinished(image) {
-  return !imageState(image).pending;
+function acceptReceipt(row, image) {
+  row.image = image;
+  renderImage(row);
+  receipts.watch(row);
 }
 function currentReceipt(row, image, revision) {
   return !row.deleted && revision === sessionRevision && row.image === image;
+}
+function offerConversionRetry(row) {
+  const image = row.image;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = 'Retry conversion';
+  button.addEventListener('click', async () => {
+    if (button.disabled || row.deleted || row.image !== image || !account) return;
+    const revision = sessionRevision;
+    button.disabled = true;
+    try {
+      const updated = await api(`uploads/${image.id}/retry`, 'POST');
+      if (!currentReceipt(row, image, revision)) return;
+      if (updated.id !== image.id) throw new Error('Unexpected upload record.');
+      acceptReceipt(row, updated);
+    } catch (error) {
+      if (currentReceipt(row, image, revision)) row.status.append(` Retry rejected: ${error.message}`);
+    } finally { button.disabled = false; }
+  });
+  row.status.append(' ', button);
 }
 function renderImage(row, persist = true) {
   if (row.deleted) return;
   const image = row.image;
   const state = imageState(image);
   const stopped = state.failed || state.cancelled || state.incomplete;
-  row.failed = stopped || image.state === 'retry_wait';
+  row.failed = stopped || state.retrying;
   row.progress.hidden = stopped;
   if (row.retry) row.retry.hidden = true;
   if (state.ready) {
@@ -826,34 +853,16 @@ function renderImage(row, persist = true) {
     if (state.cancelled) row.status.textContent = image.error || 'This upload was cancelled.';
     else if (state.incomplete) row.status.textContent = 'Incomplete response. The final link is missing. Check the gallery.';
     else if (state.failed) row.status.textContent = image.error || 'Upload failed.';
-    else if (image.state === 'retry_wait') {
-      const next = new Date(image.next_retry_at);
-      const when = image.next_retry_at && Number.isFinite(next.getTime()) ? ' at ' + next.toISOString() : '';
+    else if (state.retrying) {
+      const next = new Date(state.nextRetryAt);
+      const when = state.nextRetryAt && Number.isFinite(next.getTime()) ? ' at ' + next.toISOString() : '';
       row.status.textContent = `${image.error || 'Conversion failed.'} Automatic retry pending${when}.`;
     } else row.status.textContent = image.error || `Processing: ${image.state}.`;
     if (state.link) {
       const link=document.createElement('a');link.href=image.url;link.textContent='Temporary original link';link.target='_blank';link.rel='noopener';row.status.append(' ',link);
     }
     if (state.failed && !image.retryable) offerReceptionRetry(row);
-    if (state.failed && image.retryable) {
-      const button=document.createElement('button');button.type='button';button.textContent='Retry conversion';
-      button.addEventListener('click', async () => {
-        if (button.disabled || row.deleted || row.image !== image || !account) return;
-        const revision = sessionRevision;
-        button.disabled = true;
-        try {
-          const updated = await api(`uploads/${image.id}/retry`, 'POST');
-          if (!currentReceipt(row, image, revision)) return;
-          if (updated.id !== image.id) throw new Error('Unexpected upload record.');
-          row.image = updated;
-          renderImage(row);
-          if (!imageFinished(updated)) receipts.watch(row, account.id);
-        } catch (error) {
-          if (currentReceipt(row, image, revision)) row.status.append(` Retry rejected: ${error.message}`);
-        } finally { button.disabled = false; }
-      });
-      row.status.append(' ',button);
-    }
+    if (state.failed && image.retryable) offerConversionRetry(row);
   }
   if (persist) savePending();
   updateTotal();
@@ -885,19 +894,20 @@ function receiptQueue() {
   }
   function schedule(job, returning = false) {
     if (document.hidden) return;
-    const retry = job.image.state === 'retry_wait' && Number.isFinite(job.image.next_retry_at) ? job.image.next_retry_at : 0;
-    const delay = Math.max(returning ? 0 : job.delay, retry - Date.now());
+    const {nextRetryAt} = imageState(job.image);
+    const delay = Math.max(returning ? 0 : job.delay, nextRetryAt - Date.now());
     job.timer = setTimeout(() => {
       job.timer = undefined;
       if (!current(job)) return;
-      if (retry > Date.now()) return schedule(job, true);
+      if (nextRetryAt > Date.now()) return schedule(job, true);
       ready.add(job);
       drain();
     }, Math.min(0x7fffffff, delay));
   }
-  function watch(row, owner) {
+  function watch(row) {
     stop(row);
-    const job = {row, owner, revision: sessionRevision, image: row.image, delay: 1000};
+    if (!row.image || !imageState(row.image).pending) return;
+    const job = {row, owner: account.id, revision: sessionRevision, image: row.image, delay: 1000};
     jobs.set(row, job);
     schedule(job);
   }
@@ -942,7 +952,7 @@ function receiptQueue() {
       job.delay = updated.state === 'queued' ? Math.min(8000, job.delay * 2) : 1000;
       row.image = job.image = updated;
       renderImage(row, false);
-      if (imageFinished(updated)) {
+      if (!imageState(updated).pending) {
         jobs.delete(row);
         pendingWrite = pendingRefresh = true;
       }
