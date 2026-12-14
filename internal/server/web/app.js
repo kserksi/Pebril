@@ -886,7 +886,7 @@ function receiptQueue() {
     jobs.delete(row);
     ready.delete(job);
     if (job.timer !== undefined) clearTimeout(job.timer);
-    job.controller?.abort();
+    job.cancel?.();
   }
   function reset() {
     for (const row of jobs.keys()) stop(row);
@@ -914,7 +914,7 @@ function receiptQueue() {
   function visibilityChanged() {
     ready.clear();
     for (const job of jobs.values()) {
-      if (job.controller) continue;
+      if (job.cancel) continue;
       if (job.timer !== undefined) clearTimeout(job.timer);
       job.timer = undefined;
       schedule(job, true);
@@ -944,9 +944,19 @@ function receiptQueue() {
   async function check(job) {
     const {row, image} = job;
     active++;
-    job.controller = new AbortController();
+    const controller = new AbortController();
+    // Free the slot on timeout or session change even if the transport
+    // delays cancellation. A late reply must never update this row.
+    const cancelled = new Promise((_, reject) => {
+      job.cancel = () => {
+        reject(new Error('Status check timed out. Retrying.'));
+        controller.abort();
+      };
+    });
+    const deadline = setTimeout(job.cancel, 30000);
     try {
-      const updated = await api(`uploads/${image.id}`, 'GET', undefined, job.controller.signal);
+      const request = api(`uploads/${image.id}`, 'GET', undefined, controller.signal);
+      const updated = await Promise.race([request, cancelled]);
       if (!current(job)) return;
       if (updated.id !== image.id) throw new Error('Unexpected upload record.');
       job.delay = updated.state === 'queued' ? Math.min(8000, job.delay * 2) : 1000;
@@ -965,8 +975,9 @@ function receiptQueue() {
         offerReceptionRetry(row); updateTotal();
       }
     } finally {
+      clearTimeout(deadline);
+      job.cancel = null;
       active--;
-      job.controller = null;
       if (current(job)) schedule(job);
       drain();
     }

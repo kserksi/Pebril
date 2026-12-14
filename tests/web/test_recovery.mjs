@@ -72,7 +72,7 @@ async function browser({saved = new Map(), user = owner(1), storageError = false
     async fetch(path, options = {}) {
       state.fetches.push({path, options});
       if (path.endsWith('/status')) return response({version: 'test', config_revision: 1, sqlite: true, native: {svg: true, gif: true}});
-      if (path.endsWith('/account')) return response({initialized: true, user: state.user, csrf: 'PRIVATE CSRF TOKEN'});
+      if (path.endsWith('/account')) return response({initialized: true, user: state.user, csrf: state.csrf || 'PRIVATE CSRF TOKEN'});
       if (path.endsWith('/logout')) { if (state.logout) return state.logout(); state.user = null; return response({}); }
       if (path.includes('/images?')) return response({images: [], total: 0});
       if (path.includes('/uploads/')) return state.poll(path, options);
@@ -341,6 +341,54 @@ for (const count of [1, 10, 100]) {
   assert.deepEqual(restored.records(), []);
   await restored.select('#copy-urls').listeners.click();
   assert.equal(restored.state.clipboard, ids.map(id => 'https://example.invalid/image/' + id).join('\n'));
+}
+
+// A transport that ignores abort must not occupy every slot indefinitely.
+const slowIDs = Array.from({length: 7}, (_, i) => 'slow-' + i);
+async function stalledChecks() {
+  const saved = new Map([
+    [storageKey(1), JSON.stringify(slowIDs.map(id => record(id, id, id)))],
+    [storageKey(2), JSON.stringify([record('other', 'other', 'other')])]
+  ]);
+  const app = await browser({saved});
+  const held = [];
+  app.state.poll = path => held.length < 6 ? new Promise(resolve => held.push(resolve))
+    : response(completed(path.split('/').at(-1)).body);
+  await app.advance(1);
+  assert.equal(requests(app).length, 6);
+  return {app, held};
+}
+const {app: stalled, held} = await stalledChecks();
+await stalled.advance(29);
+assert.equal(requests(stalled).length, 6);
+await stalled.advance(1);
+assert.equal(requests(stalled).length, 7, 'A seventh row must progress when the six earlier checks time out');
+assert(requests(stalled).slice(0, 6).every(call => call.options.signal.aborted));
+assert.deepEqual(stalled.records().map(item => item.id), slowIDs.slice(0, 6));
+assert.match(stalled.select('#upload-history').children[0].children[1].textContent, /timed out/i);
+for (const finish of held) finish(response({}, 401));
+await settle();
+assert.equal(stalled.select('#account-form').hidden, true, 'A late 401 after timeout must not revoke the account');
+await stalled.advance(1);
+assert.equal(requests(stalled).length, 13);
+assert.deepEqual(stalled.records(), []);
+assert.equal(stalled.timers.length, 0);
+
+// Switching users or replacing the same session must free every slot immediately.
+for (const id of [1, 2]) {
+  const {app, held} = await stalledChecks();
+  app.state.csrf = 'replacement-session';
+  await app.account(owner(id));
+  assert(requests(app).every(call => call.options.signal.aborted));
+  await app.advance(1);
+  assert.deepEqual(app.records(), [], 'The new session checks its own history without waiting for the old one');
+  for (const finish of held) finish(response(completed('slow-0', '/private/stale').body));
+  await settle();
+  await app.select('#copy-urls').listeners.click();
+  const current = id === 1 ? slowIDs : ['other'];
+  assert.equal(app.state.clipboard, current.map(item => 'https://example.invalid/image/' + item).join('\n'));
+  if (id !== 1) assert.deepEqual(app.records(1).map(item => item.id), slowIDs);
+  assert.equal(app.timers.length, 0);
 }
 
 // Staggered replies share the account check even if one ticket remains pending.
